@@ -122,7 +122,9 @@ def first_sentence(text: str, limit: int = 170) -> str:
 # ----------------------------------------------------------------------------
 
 
-def suggest_offer(ctx: Ctx, exclude_percent: bool = True) -> Optional[dict]:
+def suggest_offer(ctx: Ctx, exclude_percent: bool = True, theme: str = "") -> Optional[dict]:
+    """A catalog offer to PROPOSE (never the merchant's own). A real match with this merchant (its name, offers, review
+    themes) or with the gap being discussed (`theme`) beats the generic type score, so a pizza place is not offered a thali."""
     active = {as_str(o.get("title")).lower() for o in ctx.active_offers()}
     prof = merchant_profile_tokens(ctx)
     cands = []
@@ -134,16 +136,23 @@ def suggest_offer(ctx: Ctx, exclude_percent: bool = True) -> Optional[dict]:
         if as_str(e.get("audience")) not in ("new_user", "all", ""):
             continue
         typ = as_str(e.get("type"))
-        if exclude_percent and typ == "percentage_discount":
+        if exclude_percent and typ == "percentage_discount" and not theme:
             continue
         s = {"service_at_price": 3, "free_service": 2, "free_trial": 2, "bogo": 2, "free_addon": 1}.get(typ, 0)
-        s += 2 * len(_tokens(title) & prof)
-        cands.append((s, -i, e))
+        overlap = len(_tokens(title) & prof)
+        s += 2 * overlap
+        if theme and theme.lower() in title.lower():
+            s += 20
+        cands.append((s, overlap, -i, e))
     if not cands:
         return None
-    cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if theme and any(c[0] >= 20 for c in cands):
+        cands = [c for c in cands if c[0] >= 20]
+    elif any(c[1] > 0 for c in cands):
+        cands = [c for c in cands if c[1] > 0]         # a real match with this merchant is decisive
+    cands.sort(key=lambda x: (x[0], x[2]), reverse=True)
     top = [c for c in cands if c[0] >= cands[0][0] - 1][:2]
-    return top[stable_int(ctx.seed, "offer") % len(top)][2]
+    return top[stable_int(ctx.seed, "offer") % len(top)][3]
 
 
 # ----------------------------------------------------------------------------
@@ -189,6 +198,19 @@ def compute_levers(ctx: Ctx, include_plan: bool = False) -> list:
                    ("calls_peer", f"Peer average calls in 30 days for a {noun}: {count(calls_peer)}.", "category.peer_stats.avg_calls_30d")],
             ask_key="offer_post", why="calls well below peer average",
             lead_numbers=[count(pf["calls"]), count(calls_peer)]))
+    if (pf["views"] is not None and views_peer and pf["views"] <= 0.6 * views_peer
+            and pf["ctr"] is not None and ctr_peer and pf["ctr"] >= 1.15 * ctr_peer):
+        sug_r = suggest_offer(ctx)
+        L.append(Lever(
+            "reach_gap", 9.2,
+            f"your click rate is {pct1(pf['ctr'])} against a {noun} average of {pct1(ctr_peer)}, but your listing got only {units(pf['views'], 'view')} "
+            f"in 30 days against an average of {count(views_peer)} — people who find you click, so reach is the gap.",
+            facts=[("ctr", f"Click rate (CTR) over 30 days: {pct1(pf['ctr'])}.", P + "ctr"),
+                   ("ctr_peer", f"Peer average CTR for a {noun}: {pct1(ctr_peer)}.", "category.peer_stats.avg_ctr"),
+                   ("views_30d", f"Views in the last 30 days: {count(pf['views'])}.", P + "views"),
+                   ("views_peer", f"Peer average views in 30 days for a {noun}: {count(views_peer)}.", "category.peer_stats.avg_views_30d")],
+            ask_key="offer_post", why="strong click rate but very low reach", suggest=as_str(sug_r.get("title")) if sug_r else "",
+            lead_numbers=[pct1(pf["ctr"]).rstrip('%'), pct1(ctr_peer).rstrip('%'), count(pf["views"]), count(views_peer)]))
     if pf["views"] is not None and views_peer and pf["views"] <= 0.6 * views_peer:
         L.append(Lever(
             "views_gap", 6,
@@ -380,3 +402,26 @@ def strengths(ctx: Ctx) -> list:
                     ("strength_offer", f"Active offer: {as_str(act[0].get('title'))}.", "merchant.offers"), []))
     out.sort(key=lambda x: -x[0])
     return out
+
+
+def pending_thread(ctx: Ctx) -> Optional[dict]:
+    """The merchant's last message is still unanswered by us: they replied to Vera (interested / asked something) and
+    nothing from Vera followed. Returns {'proposal', 'merchant_said', 'vera_said'} or None. Auto-replies never count."""
+    hist = [as_dict(h) for h in as_list(ctx.merchant.get("conversation_history"))]
+    if not hist:
+        return None
+    last = hist[-1]
+    if as_str(last.get("from")) != "merchant":
+        return None
+    said = as_str(last.get("body")).strip()
+    eng = as_str(last.get("engagement")).lower()
+    if not said or "auto" in eng or "no_reply" in eng or "not_interested" in eng or "stop" in eng:
+        return None
+    if not ("?" in said or "intent" in eng or re.search(r"\b(yes|haan|ha|ok|okay|sure|go ahead|kar do|chalega)\b", said, re.I)):
+        return None
+    vera = next((as_str(h.get("body")) for h in reversed(hist[:-1]) if as_str(h.get("from")) == "vera"), "")
+    prop = ""
+    m = re.search(r"(?:want me to|shall i|should i|can i)\s+(.{6,120}?)\?", vera, re.I)
+    if m:
+        prop = m.group(1).strip()
+    return {"proposal": prop, "merchant_said": said[:160], "vera_said": vera[:200]}

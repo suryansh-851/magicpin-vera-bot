@@ -141,7 +141,8 @@ def create_app(cfg: Optional[config_mod.Config] = None, state: Optional[BotState
     async def stats():   # counters only, no payload data
         e = state.engine
         return {"engine": e.stats.as_dict(), "llm_calls": e.llm.calls, "llm_errors": e.llm.errors, "cache_entries": len(e.cache),
-                "conversations": len(state.conversations), "suppression_keys_used": len(state.used_keys)}
+                "conversations": len(state.conversations), "suppression_keys_used": len(state.used_keys),
+                "sent_by": dict(state.sent_sources), "llm": e.llm.summary()}
 
     @app.get("/")
     async def root():

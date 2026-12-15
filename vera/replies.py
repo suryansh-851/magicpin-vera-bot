@@ -193,7 +193,8 @@ def resolve(state: BotState, req: Req) -> Conversation:
                         cta=src.cta if src else "open_ended", plan=src.plan if src else None)
     if src is not None:       # same topic, fresh thread: stage / ended / history are NOT inherited
         conv.decision, conv.topic = src.decision, src.topic
-        conv.pending = {"slots": list(as_list(src.pending.get("slots")))}
+        conv.pending = {"slots": list(as_list(src.pending.get("slots"))),
+                        "options": list(as_list(src.pending.get("options"))), "option_kind": src.pending.get("option_kind", "")}
     state.conversations[cid] = conv
     return conv
 
@@ -523,6 +524,33 @@ def customer_move(conv, ms, intent, req, topic, lang, v, state) -> Reply:
     if k in ("decline", "thanks") and not (k == "thanks" and conv.stage == "opened" and slots):
         conv.ended, conv.stage = True, "closed"
         return _end("The customer declined or acknowledged and nothing is pending; closing politely without another message.", k)
+    opts = [o for o in as_list(conv.pending.get("options")) if isinstance(o, str)]
+    if opts and not slots and k == "slot":
+        n = int(intent.detail["slot"])
+        choice = opts[n - 1]
+        if conv.pending.get("option_kind") == "appt":
+            if choice == "confirm":
+                conv.stage = "done"
+                t = ctx.facts.text("appt_time")
+                when = f" at {re.sub(r'^The appointment is at ', '', t).rstrip('.')}" if t else ""
+                return Reply("send", "Customer replied 1 (confirm) to the appointment reminder; thanked them, no claim beyond 'noted'.",
+                             intro=_say(lang, f"Thank you — noted. See you tomorrow{when}.", f"Shukriya — noted. Kal{when} milte hain."), cta="none", kind="confirm", inline=True)
+            conv.pending["awaiting_time"] = True
+            return Reply("send", "Customer replied 2 (needs a different time); asked for a day and time instead of guessing one.",
+                         intro=_say(lang, "No problem.", "Koi baat nahi."),
+                         ask=_say(lang, "Tell us a day and time that suits you and we'll confirm.", "Aapko kaun sa din aur time suit karega, bata dijiye, hum confirm kar denge."),
+                         cta="open_ended", kind="reschedule", inline=True)
+        conv.pending["chosen"], conv.pending["awaiting_time"] = choice, True      # "week" choice: we have no slot data, so ask for a day and time
+        return Reply("send", f"Customer picked '{choice}'; we hold no slot data, so asked for a day and time instead of inventing one.",
+                     intro=_say(lang, f"Lovely — {choice} it is.", f"Theek hai — {'is hafte' if choice == 'this week' else 'agle hafte'}."),
+                     ask=_say(lang, "Tell us a day and time that suits you and we'll confirm.", "Aapko kaun sa din aur time suit karega, bata dijiye, hum confirm kar denge."),
+                     cta="open_ended", kind="slot", inline=True)
+    if conv.pending.get("awaiting_time") and k == "other":
+        conv.stage = "done"
+        conv.pending["awaiting_time"] = False
+        return Reply("send", "Customer sent a day/time in free text; acknowledged it once without confirming a specific slot we cannot see.",
+                     intro=_say(lang, "Thank you — we've noted that and the team will confirm shortly.", "Shukriya — humne note kar liya hai, team jaldi confirm karegi."),
+                     cta="none", kind="other", inline=True)
     if k == "slot" and slots:
         n = int(intent.detail["slot"])
         chosen = slots[n - 1]
@@ -602,7 +630,8 @@ def core(state: BotState, req: Req, conv: Optional[Conversation] = None) -> tupl
     state.observe_clock(req.now)
     slots = _slots(conv)
     last_cta = conv.cta
-    intent = intents.classify(req.message, n_slots=len(slots), last_cta=last_cta)
+    n_choices = len(slots) or len([o for o in as_list(conv.pending.get("options")) if isinstance(o, str)])
+    intent = intents.classify(req.message, n_slots=n_choices, last_cta=last_cta)
     # the same long canned text again (even in another conversation) is an auto-reply, whatever it says
     norm = _norm(req.message)
     if intent.kind not in ("stop", "hostile", "empty") and len(norm) >= 25 and norm in ms.recent_texts:
@@ -684,7 +713,8 @@ def validate(topic: drafts.Topic, rep: Reply, previous: list, lang: str, custome
     ctx.facts.add("reply_vocab", _VOCAB, "reply policy", True)
     if customer:
         ctx.lang = "hinglish" if lang == "hinglish" else "en"     # the reply mirrors the customer, so judge it against that
-    stub = Plan(angle="reply", cta=rep.cta, draft=rep.draft)
+    stub = Plan(angle="reply", cta=rep.cta, draft=rep.draft,
+                options=list(getattr(getattr(topic, "plan", None), "options", None) or []))      # "Reply 1 / 2" asks repeat their digits
     res = validator.check(body, ctx, stub, rep.cta, previous=previous, relax_length=True)
     errs = [e for e in res.errors if not e.startswith("too close to a published case study")]
     return errs

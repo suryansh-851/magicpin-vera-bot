@@ -50,10 +50,10 @@ class FakeLLM(LLM):
             return LLMResult(error=type(r).__name__)
         return r if isinstance(r, LLMResult) else LLMResult(data=r)
 
-    def complete(self, system, user, fields=("body",), timeout=None):
+    def complete(self, system, user, fields=("body",), timeout=None, extra_key=""):
         return self._answer(system, user)
 
-    async def acomplete(self, system, user, fields=("body",), timeout=None):
+    async def acomplete(self, system, user, fields=("body",), timeout=None, extra_key=""):
         if self.delay:
             await asyncio.sleep(self.delay)
         return self._answer(system, user)

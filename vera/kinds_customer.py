@@ -109,66 +109,94 @@ def plan_checkin(ctx: Ctx, why: str = "", adapted: bool = False) -> Plan:
     lv = last_visit(ctx)
     p = Plan(angle="customer_checkin", lever="warmth + a single easy yes", evidence="unverifiable", adapted=adapted)
     p.greeting = greeting(ctx, r)
-    since = ""
-    if parse_dt(lv):
+    has_lv = bool(parse_dt(lv))
+    # "it's been a while" only when the trigger itself says the customer lapsed and the record does not say the customer is active
+    lapsed = ctx.kind in ("customer_lapsed_soft", "customer_lapsed_hard") and as_str(g(ctx.customer, "state")).lower() != "active"
+    if has_lv:
         fact(ctx, "last_visit", f"The customer's last visit was on {dmy(lv)}.", "customer.relationship.last_visit")
-        since = ctx.T(f" since your last visit on {dm(lv)}", f" aapki last visit {dm(lv)} ko thi", f" aapki last visit {dm(lv)} ko thi")
-    p.lead_key = "last_visit" if since else ""
-    if ctx.lang in ("hi", "hinglish"):
-        lead = f"kaafi time ho gaya —{since}." if since else "kaafi time ho gaya aapko dekhe hue."
-        if ctx.lang == "hi":
-            lead = f"kaafi samay ho gaya —{since}." if since else "kaafi samay ho gaya aapko dekhe hue."
-    else:
-        lead = f"it's been a while{since}." if since else "it's been a while since we saw you."
+    p.lead_key = "last_visit" if has_lv else ""
     visits, first = as_num(g(ctx.customer, "relationship", "visits_total")), as_str(g(ctx.customer, "relationship", "first_visit"))
+    # facts from the record only; "it's been a while" only for a lapsed trigger; never a duration, a due date or an interval
     if visits and visits >= 2 and parse_dt(first):
-        # the customer's own record, folded into the lead so the message does not get a sentence longer
         since_txt = parse_dt(first).strftime("%b %Y")
         fact(ctx, "visit_history", f"The customer has visited {count(visits)} times since {since_txt}.", "customer.relationship.visits_total")
-        if ctx.lang in ("hi", "hinglish"):
-            word = "samay" if ctx.lang == "hi" else "time"
-            lead = f"aap {since_txt} se {count(visits)} baar aa chuke hain, aur kaafi {word} ho gaya —{since}." if since else \
-                f"aap {since_txt} se {count(visits)} baar aa chuke hain, aur kaafi {word} ho gaya."
+        if has_lv and lapsed:
+            fact(ctx, "lapsed", f"The trigger says this customer has lapsed (customer state: {as_str(g(ctx.customer, 'state'))}).", "trigger.kind + customer.state")
+            lead = ctx.T(f"it's been a while since your last visit on {dm(lv)}, after {count(visits)} visits with us since {since_txt}.",
+                         f"aapki aakhri visit {dm(lv)} ko thi, kaafi time ho gaya — {since_txt} se {count(visits)} baar aa chuke hain.",
+                         f"last visit {dm(lv)} ko thi, kaafi time ho gaya — {since_txt} se {count(visits)} baar aa chuke hain.")
+        elif has_lv:
+            lead = ctx.T(ctx.pick([f"you've visited us {count(visits)} times since {since_txt}, most recently on {dm(lv)}.",
+                                   f"that's {count(visits)} visits with us since {since_txt}, the latest on {dm(lv)}."], "ck_lead"),
+                         f"aap {since_txt} se {count(visits)} baar aa chuke hain, aakhri baar {dm(lv)} ko.",
+                         f"aap {since_txt} se {count(visits)} baar aa chuke hain, last visit {dm(lv)} ko thi.")
         else:
-            # same data for two customers must not read as one template: the wording rotates by a stable per-conversation choice
-            lead = ctx.pick([f"you've visited us {count(visits)} times since {since_txt}, and it's been a while{since}.",
-                             f"it's been a while{since} — after {count(visits)} visits with us since {since_txt}."], "ck_lead") if since else \
-                f"you've visited us {count(visits)} times since {since_txt}, and it's been a while."
+            lead = ctx.T(f"you've visited us {count(visits)} times since {since_txt}.",
+                         f"aap {since_txt} se {count(visits)} baar aa chuke hain.", f"aap {since_txt} se {count(visits)} baar aa chuke hain.")
+    elif has_lv:
+        if lapsed:
+            fact(ctx, "lapsed", f"The trigger says this customer has lapsed (customer state: {as_str(g(ctx.customer, 'state'))}).", "trigger.kind + customer.state")
+            lead = ctx.T(f"it's been a while since your last visit on {dm(lv)}.", f"aapki aakhri visit {dm(lv)} ko thi, kaafi time ho gaya.",
+                         f"last visit {dm(lv)} ko thi, kaafi time ho gaya.")
+        else:
+            lead = ctx.T(f"your last visit with us was on {dm(lv)}.", f"aapki aakhri visit {dm(lv)} ko thi.", f"aapki last visit {dm(lv)} ko thi.")
+    else:
+        lead = ctx.T("we'd love to see you again.", "hum aapko dobara dekhna chahenge.", "hum aapko dobara dekhna chahenge.")
     sup = []
     offers = [t for t, cat in customer_offers(ctx, "customer_lapsed_soft") if (as_str(cat.get("audience")) if cat else "all") in ("all", "repeat_user", "")]
     if offers:
         fact(ctx, "live_offer", f"Active offer: {offers[0]}.", "merchant.offers")
         sup.append(ctx.T(f"{offers[0]} is on at the moment.", f"{offers[0]} abhi chal raha hai.", f"{offers[0]} abhi chal raha hai."))
-    invites = {
-        "dentists": ("If a routine check-up is due, reply YES and we'll share the open slots.",
-                     "Agar routine check-up ka time ho gaya ho to YES likhiye, hum open slots bhej denge.",
-                     "Agar routine check-up ka time ho to YES likh dijiye, hum open slots bhej denge."),
-        "salons": ("If you'd like a refresh, reply YES and we'll share the open slots.",
-                   "Agar aap aana chahein to YES likhiye, hum open slots bhej denge.",
-                   "Agar aana chahein to YES likh dijiye, hum open slots bhej denge."),
-        "gyms": ("We'd love to see you back — reply YES and we'll share the class timings.",
-                 "Hum aapko wapas dekhna chahte hain — YES likhiye, hum class timings bhej denge.",
-                 "Hum aapko wapas dekhna chahenge — YES likh dijiye, hum class timings bhej denge."),
-        "pharmacies": ("If you need anything from us, reply YES and we'll get in touch about your usual items.",
-                       "Agar kuch chahiye ho to YES likhiye, hum aapke usual items ke baare mein baat kar lenge.",
-                       "Agar kuch chahiye ho to YES likh dijiye, hum aapke usual items ke baare mein baat kar lenge."),
-        "restaurants": ("Reply YES and we'll send you our menu and what's on right now.",
-                        "YES likhiye, hum menu aur abhi kya chal raha hai bhej denge.",
-                        "YES likh dijiye, hum menu aur abhi kya chal raha hai bhej denge."),
-    }
-    en, hi, mix = invites.get(ctx.slug, ("Reply YES and we'll share what's available.", "YES likhiye, hum details bhej denge.", "YES likh dijiye, hum details bhej denge."))
-    alt_en = {"dentists": "Whenever a check-up suits you, reply YES and we'll send the open slots.",
-              "salons": "Whenever you fancy a refresh, reply YES and we'll send the open slots.",
-              "gyms": "Reply YES and we'll send the class timings so you can pick one that suits you.",
-              "pharmacies": "Reply YES if you'd like us to get your usual items ready.",
-              "restaurants": "Reply YES and we'll send our menu and what's on right now."}.get(ctx.slug)
-    if alt_en and ctx.lang not in ("hi", "hinglish"):
-        en = ctx.pick([en, alt_en], "ck_invite")
+    # one tiny reply instead of a generic YES; nothing in the asks claims a due date, a recall interval or a stock fact
+    week = {"dentists": ("If you'd like to book a check-up, reply 1 for this week or 2 for next week and we'll share the open slots.",
+                         "Check-up book karna chahein to is hafte ke liye 1 ya agle hafte ke liye 2 likhiye, hum open slots bhej denge.",
+                         "Check-up book karna ho to is week ke liye 1 ya next week ke liye 2 likh dijiye, hum open slots bhej denge."),
+            "salons": ("If you'd like a refresh, reply 1 for this week or 2 for next week and we'll share the open slots.",
+                       "Aana chahein to is hafte ke liye 1 ya agle hafte ke liye 2 likhiye, hum open slots bhej denge.",
+                       "Aana chahein to is week ke liye 1 ya next week ke liye 2 likh dijiye, hum open slots bhej denge."),
+            "gyms": ("We'd love to see you back — reply 1 for this week or 2 for next week and we'll send the class timings.",
+                     "Hum aapko wapas dekhna chahte hain — is hafte ke liye 1 ya agle hafte ke liye 2 likhiye, hum class timings bhej denge.",
+                     "Hum aapko wapas dekhna chahenge — is week ke liye 1 ya next week ke liye 2 likh dijiye, hum class timings bhej denge.")}
+    other = {"restaurants": ("Reply YES and we'll send you our menu and what's on right now.",
+                             "YES likhiye, hum menu aur abhi kya chal raha hai bhej denge.",
+                             "YES likh dijiye, hum menu aur abhi kya chal raha hai bhej denge.")}
+    cta = "binary_yes_no"
+    if ctx.slug in week:
+        en, hi, mix = week[ctx.slug]
+        if offers and ctx.slug == "gyms":
+            en = "Reply 1 to come in this week or 2 for next week and we'll send the class timings."
+            hi = "Is hafte aane ke liye 1 ya agle hafte ke liye 2 likhiye, hum class timings bhej denge."
+            mix = "Is week aane ke liye 1 ya next week ke liye 2 likh dijiye, hum class timings bhej denge."
+        cta, p.options, p.option_kind = "multi_choice_slot", ["this week", "next week"], "week"
+        alt_en = {"dentists": "For a routine check-up, reply 1 for this week or 2 for next week and we'll send the open slots.",
+                  "salons": "Whenever you fancy a refresh, reply 1 for this week or 2 for next week and we'll send the open slots."}.get(ctx.slug)
+        if alt_en and ctx.lang not in ("hi", "hinglish") and not offers:
+            en = ctx.pick([en, alt_en], "ck_invite")
+    elif ctx.slug == "pharmacies":
+        en = "Tell us the medicine name or send a photo of the strip, and we'll check it for you."
+        hi = "Jo medicine chahiye, uska naam batayiye ya strip ki photo bhej dijiye, hum check kar denge."
+        mix = "Jo medicine chahiye, uska naam bata dijiye ya strip ki photo bhej dijiye, hum check kar lenge."
+        cta = "open_ended"
+        if visits and visits >= 2 and parse_dt(first):
+            since_txt = parse_dt(first).strftime("%b %Y")
+            if has_lv:
+                lead = ctx.T(f"thank you for choosing us — {count(visits)} visits since {since_txt}, the latest on {dm(lv)}.",
+                             f"{since_txt} se {count(visits)} baar aane ke liye shukriya — aakhri baar {dm(lv)} ko.",
+                             f"{since_txt} se {count(visits)} baar aane ke liye shukriya — last visit {dm(lv)} ko thi.")
+            else:
+                lead = ctx.T(f"thank you for choosing us — {count(visits)} visits since {since_txt}.",
+                             f"{since_txt} se {count(visits)} baar aane ke liye shukriya.",
+                             f"{since_txt} se {count(visits)} baar aane ke liye shukriya.")
+            p.lead_key = "visit_history"
+    else:
+        en, hi, mix = other.get(ctx.slug, ("Reply YES and we'll share what's available.", "YES likhiye, hum details bhej denge.", "YES likh dijiye, hum details bhej denge."))
     ask = ctx.T(en, hi, mix)
+    if adapted:
+        p.tick_skip = None            # set by the caller when the mismatch makes a live send pointless (see plan_refill)
     p.notes.append(why or "Customer check-in: the only fact asserted is the last visit date from the record; no duration, state or service is claimed.")
     if getattr(ctx, "cmode", "full") == "light":
         p.notes.append("Consent is for promotional offers only, so the message is light and non-clinical, with an opt-out line.")
-    return finish(ctx, p, lead, sup, ask, "binary_yes_no")
+    return finish(ctx, p, lead, sup, ask, cta)
 
 
 # ----------------------------------------------------------------------------
@@ -213,6 +241,8 @@ def plan_recall(ctx: Ctx) -> Plan:
     svc = service_phrase(pl.get("service_due"))
     last, due = as_str(pl.get("last_service_date")) or last_visit(ctx), as_str(pl.get("due_date"))
     slots = as_list(pl.get("available_slots"))
+    if not svc and not slots and not parse_dt(due):          # a recall with nothing in it: say only what the record says, with the 1/2 week reply
+        return plan_checkin(ctx, "recall_due with a placeholder payload: no service, due date or slots were given, so only the visit record is used and no interval is claimed.")
     p = Plan(angle="recall_due", lever="specificity + effort externalisation (slots ready)", evidence="confirmed")
     p.greeting = greeting(ctx, r)
     if svc:
@@ -225,9 +255,9 @@ def plan_recall(ctx: Ctx) -> Plan:
     p.lead_numbers = [str(parse_dt(due).day)] if parse_dt(due) else []
     light = getattr(ctx, "cmode", "full") == "light"
     if light:
-        lead = ctx.T(f"it's been a while since your last visit on {dm(last)}." if parse_dt(last) else "it's been a while since your last visit.",
-                     f"kaafi samay ho gaya, aapki last visit {dm(last)} ko thi." if parse_dt(last) else "kaafi samay ho gaya.",
-                     f"kaafi time ho gaya, aapki last visit {dm(last)} ko thi." if parse_dt(last) else "kaafi time ho gaya.")
+        lead = ctx.T(f"your last visit with us was on {dm(last)}." if parse_dt(last) else "we'd love to see you again.",
+                     f"aapki aakhri visit {dm(last)} ko thi." if parse_dt(last) else "hum aapko dobara dekhna chahenge.",
+                     f"aapki last visit {dm(last)} ko thi." if parse_dt(last) else "hum aapko dobara dekhna chahenge.")
     elif svc and parse_dt(due):
         lead = ctx.T(f"it's time for your {svc} — you last came on {dm(last)} and it's due on {dm(due)}." if parse_dt(last) else f"it's time for your {svc}, due on {dm(due)}.",
                      f"aapki {svc} ka samay ho gaya hai — last visit {dm(last)} ko thi, due date {dm(due)} hai." if parse_dt(last) else f"aapki {svc} {dm(due)} ko due hai.",
@@ -276,13 +306,23 @@ def plan_appointment(ctx: Ctx) -> Plan:
         fact(ctx, "appt_service", f"The appointment is for {svc}.", "trigger.payload")
     fact(ctx, "appt_tomorrow", "The customer has an appointment tomorrow.", "trigger.kind")
     p.lead_key = "appt_tomorrow"
-    lead = ctx.T(f"just a reminder that you have an appointment with us tomorrow{when}{what}.",
-                 f"yaad dilana tha ki kal aapka appointment hai{when}{what}.",
-                 f"yaad dilana tha ki kal aapka appointment hai{when}{what}.")
-    ask = ctx.T("Reply CONFIRM to keep it, or RESCHEDULE if you need another time.",
-                "Theek hai to CONFIRM likhiye, ya doosra time chahiye to RESCHEDULE likhiye.",
-                "Theek hai to CONFIRM likh dijiye, ya doosra time chahiye to RESCHEDULE likh dijiye.")
-    p.notes.append("Appointment reminder. The payload had no time or service, so none is stated; the only claim is 'tomorrow'." if not (t or svc) else "Appointment reminder with the time/service from the payload.")
+    place = {"dentists": "clinic", "salons": "salon", "gyms": "gym", "pharmacies": "pharmacy", "restaurants": "restaurant"}.get(ctx.slug, "")
+    loc = ctx.locality
+    where_en = f" at our {loc} {place}" if (loc and place) else ""
+    where_hi = f" {loc} {place} mein" if (loc and place) else ""
+    if loc:
+        fact(ctx, "appt_place", f"The business is in {loc}.", "merchant.identity.locality")
+    noun = {"restaurants": "table booking", "gyms": "booking"}.get(ctx.slug, "appointment")      # the word this category uses
+    poss_hi = "aapka appointment" if noun == "appointment" else f"aapki {noun}"
+    lead = ctx.T(f"just a reminder that you have a {noun} with us tomorrow{when}{what}{where_en}." if noun != "appointment"
+                 else f"just a reminder that you have an appointment with us tomorrow{when}{what}{where_en}.",
+                 f"yaad dilana tha ki kal{where_hi} {poss_hi} hai{when}{what}.",
+                 f"yaad dilana tha ki kal{where_hi} {poss_hi} hai{when}{what}.")
+    ask = ctx.T("Reply 1 to confirm, or 2 if you need a different time.",
+                "Confirm karne ke liye 1 likhiye, ya time badalna ho to 2 likhiye.",
+                "Confirm karne ke liye 1 likh dijiye, ya time badalna ho to 2 likh dijiye.")
+    p.options, p.option_kind = ["confirm", "reschedule"], "appt"
+    p.notes.append("Appointment reminder. The payload had no time or service, so none is stated; the only claims are 'tomorrow' and the business's own locality. The reply is one digit: 1 confirm, 2 change the time." if not (t or svc) else "Appointment reminder with the time/service from the payload; one-digit reply (1 confirm, 2 change the time).")
     return finish(ctx, p, lead, [], ask, "binary_confirm_cancel")
 
 
@@ -301,8 +341,10 @@ def _join(ctx: Ctx, items: list) -> str:
 
 def plan_refill(ctx: Ctx) -> Plan:
     if not kind_fits("chronic_refill_due", ctx.slug):
-        return plan_checkin(ctx, f"chronic_refill_due fired for a {ctx.slug.rstrip('s')} merchant: no medicines or refill cycle exist there, so a "
-                                 "light check-in is sent instead and no medicine is mentioned.", adapted=True)
+        p = plan_checkin(ctx, f"chronic_refill_due fired for a {ctx.slug.rstrip('s')} merchant: no medicines or refill cycle exist there, so a "
+                              "neutral follow-up is composed (offline) and no medicine is mentioned; a live /v1/tick skips it.", adapted=True)
+        p.tick_skip = "medicine_trigger_on_non_pharmacy"
+        return p
     pl = ctx.payload
     r = recipient(ctx)
     mols = [as_str(m) for m in as_list(pl.get("molecule_list")) if as_str(m)]

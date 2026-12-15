@@ -4,11 +4,12 @@ Plan = what the decision engine decided to say (before any wording).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Optional
 
 from .evidence import active_offers
 from .facts import FactSheet
-from .normalize import (REGIONAL_GREETING, as_dict, as_list, as_str, customer_parts, g, is_placeholder,
+from .normalize import (REGIONAL_GREETING, as_dict, as_list, as_num, as_str, customer_parts, g, is_placeholder, parse_dt,
                         merchant_lang_mode, norm_lang_pref, peer, salutation, stable_int, taboo_words,
                         trigger_customer_id, trigger_merchant_id)
 
@@ -39,10 +40,26 @@ class Plan:
     mode: str = "normal"              # normal | light
     adapted: bool = False
     slots: list = field(default_factory=list)   # slot texts offered ("Wed, 5 Nov, 6pm") so a reply "1"/"2" can be matched
+    options: list = field(default_factory=list)  # non-slot choices behind "Reply 1 / 2": ["confirm", "reschedule"] or ["this week", "next week"]
+    option_kind: str = ""                        # "appt" | "week"
 
 
 class Ctx:
-    def __init__(self, category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None) -> None:
+    @property
+    def ref_date(self):
+        """Best guess of 'today' for season logic: the tick's clock, else the trigger's own date minus days_until,
+        else the newest timestamp in the merchant's conversation history, else None (then no sentence may say 'now')."""
+        if self._now is not None:
+            return self._now
+        d, days = parse_dt(as_str(self.payload.get("date"))), as_num(self.payload.get("days_until"))
+        if d is not None and days is not None:
+            return d - timedelta(days=int(days))
+        hist = [parse_dt(as_str(as_dict(h).get("ts"))) for h in as_list(self.merchant.get("conversation_history"))]
+        hist = [h for h in hist if h is not None]
+        return max(hist) if hist else None
+
+    def __init__(self, category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None, now=None) -> None:
+        self._now = now
         self.category = as_dict(category)
         self.merchant = as_dict(merchant)
         self.trigger = as_dict(trigger)

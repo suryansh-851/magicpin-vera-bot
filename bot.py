@@ -25,22 +25,37 @@ def get_engine() -> Engine:
     return _engine
 
 
+class LLMRequired(RuntimeError):
+    """require_llm=True and the message was not written by the LLM (the reason is in the message)."""
+
+
 def compose_full(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None,
-                 use_llm: Optional[bool] = None, engine: Optional[Engine] = None) -> Decision:
-    """Whole Decision (plan, facts, validation errors). d.body is the final text; d.source says who wrote it.
+                 use_llm: Optional[bool] = None, engine: Optional[Engine] = None, require_llm: bool = False,
+                 budget_s: Optional[float] = None) -> Decision:
+    """Whole Decision (plan, facts, validation errors). d.body is the final text; d.source says who wrote it and
+    d.source_reason says why it is a fallback when it is. Nothing falls back silently.
 
     use_llm=None -> use the LLM when one is configured; False -> deterministic fallback only.
+    require_llm=True -> raise LLMRequired instead of returning a fallback (offline tools use this).
+    budget_s -> seconds the LLM may take for this message, including waiting out a 429 (offline tools pass a big one).
     """
     d = decide(category, merchant, trigger, customer)
-    if use_llm is False or not d.sendable:
+    if not d.sendable:
+        d.source, d.source_reason = "fallback", "nothing_to_send"
         return d
     eng = engine or get_engine()
-    if not eng.llm.enabled:
+    if use_llm is False:
+        d.source, d.source_reason = "fallback", "llm_not_requested"
+        if require_llm:
+            raise LLMRequired("llm_not_requested")
         return d
     key = content_key(eng.model, category, merchant, trigger, customer)
-    fin = eng.compose_sync(d, key)
+    fin = eng.compose_sync(d, key, budget_s=budget_s)
     if fin.body:
         d.body, d.source = fin.body, fin.source
+    d.source_reason, d.provider, d.model, d.candidates = fin.reason, fin.provider, fin.model, fin.candidates
+    if require_llm and d.source == "fallback":
+        raise LLMRequired(d.source_reason or "fallback")
     return d
 
 

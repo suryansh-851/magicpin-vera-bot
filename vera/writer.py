@@ -79,7 +79,15 @@ def fields_for(d: Decision) -> tuple:
     return ("intro", "closing") if d.plan.draft else ("body",)
 
 
-def build_brief(d: Decision, errors: Optional[list] = None, previous: str = "") -> str:
+ANGLES = {
+    "stake": "Open with the single most concrete number or stake from the facts (what the reader gains or loses), then the ask.",
+    "proof": "Open with the reader's own proof point or latest event from the facts, then connect it to the ask.",
+    "question": "Open with the specific thing you noticed in the facts and make the ask a tiny reply (one digit or one word).",
+}
+ANGLE_ORDER = ("stake", "proof", "question")
+
+
+def build_brief(d: Decision, errors: Optional[list] = None, previous: str = "", angle: str = "") -> str:
     ctx, plan = d.ctx, d.plan
     sender = ("Vera, magicpin's assistant, writing to the merchant" if d.send_as == "vera"
               else f"the business '{ctx.biz}' writing to its own customer (first person plural: 'we')")
@@ -110,6 +118,8 @@ def build_brief(d: Decision, errors: Optional[list] = None, previous: str = "") 
         "reference_draft": d.body,
         "output_fields": list(fields),
     }
+    if angle in ANGLES:
+        brief["angle"] = ANGLES[angle] + " Use only facts that are listed; add no new number, offer, name or claim."
     if plan.optout:
         brief["optout_line"] = plan.optout
     if plan.draft:

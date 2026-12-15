@@ -185,17 +185,36 @@ async def run_tick(state: BotState, now: dt.datetime, trigger_ids: list) -> list
     actions: list = []
     for c in chosen:
         d = c.decision
-        body, source = d.body, "fallback"
+        body, source, reason = d.body, "fallback", "tick_deadline: the LLM had not answered in time"
         task = tasks[c.tid]
         if task.done() and not task.cancelled() and task.exception() is None:
             fin = task.result()
             if fin.body:
-                body, source = fin.body, fin.source
+                body, source, reason = fin.body, fin.source, fin.reason
+        elif task.done() and not task.cancelled():
+            reason = "compose_error"
         if not body or not body.strip():
             continue
-        actions.append(_record(state, c, body, now))
+        action = _record(state, c, body, now)
+        conv = state.conversations.get(action["conversation_id"])
+        if conv is not None:
+            conv.source, conv.source_reason = source, (reason if source == "fallback" else "")
+        _count_source(state, source, reason)
+        actions.append(action)
     state.last_tick_seq = state.store.max_seq()
     return actions
+
+
+def _count_source(state: BotState, source: str, reason: str) -> None:
+    """Counters only (no payload data): how many sent messages were written by the LLM and why the others were not."""
+    st = state.sent_sources
+    st[source] = st.get(source, 0) + 1
+    if source == "fallback":
+        key = (reason or "unknown").split(":")[0]
+        if key == "llm_error":
+            key = reason.split(" ")[0]
+        r = st.setdefault("fallback_reasons", {})
+        r[key] = r.get(key, 0) + 1
 
 
 def _record(state: BotState, c: Candidate, body: str, now: dt.datetime) -> dict:
@@ -210,7 +229,8 @@ def _record(state: BotState, c: Candidate, body: str, now: dt.datetime) -> dict:
         ms.auto_reply_count = 0                 # a fresh conversation starts a fresh auto-reply ladder
     conv = Conversation(id=d.conversation_id, merchant_id=c.merchant_key, customer_id=ctx.cid or None,
                         trigger_id=c.tid, kind=ctx.kind, send_as=d.send_as, cta=d.cta, plan=d.plan, decision=d)
-    conv.pending = {"slots": list(getattr(d.plan, "slots", []) or [])}
+    conv.pending = {"slots": list(getattr(d.plan, "slots", []) or []),
+                    "options": list(getattr(d.plan, "options", []) or []), "option_kind": getattr(d.plan, "option_kind", "")}
     if d.plan.draft:                        # the draft is already in our opening message: the next "yes / CONFIRM" is the confirmation
         conv.stage, conv.pending["draft"] = "delivered", d.plan.draft
     conv.history.append({"from": "vera" if d.send_as == "vera" else "merchant_on_behalf", "body": body,

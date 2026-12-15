@@ -10,8 +10,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 # tests must never call a real LLM, even when a key is exported in the developer's shell
 os.environ["VERA_DISABLE_DOTENV"] = "1"
-for _k in ("LLM_API_KEY", "ANTHROPIC_API_KEY", "LLM_MODEL"):
+for _k in ("LLM_API_KEY", "ANTHROPIC_API_KEY", "LLM_MODEL", "GEMINI_API_KEY", "GROQ_API_KEY", "LLM_PROVIDER",
+           "LLM_BASE_URL", "LLM_BACKUP_PROVIDER", "LLM_BACKUP_MODEL", "LLM_CACHE_PATH"):
     os.environ[_k] = ""
+os.environ["LLM_CANDIDATES"] = "1"
 
 
 def _load(sub, key):

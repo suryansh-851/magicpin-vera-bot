@@ -18,3 +18,5 @@ pytest.ini
 Dockerfile
 fly.toml
 render.yaml
+.llm_cache/
+WORK/

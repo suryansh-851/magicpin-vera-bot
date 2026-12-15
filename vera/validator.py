@@ -148,7 +148,7 @@ def check(body: str, ctx: Ctx, plan: Optional[Plan] = None, cta: Optional[str] =
     # 2. numbers must be in the fact sheet (or a harmless option digit) ------
     allowed = ctx.facts.numbers()
     extra = set(number_tokens(" ".join([ctx.biz, ctx.locality, ctx.city, ctx.owner, ctx.sal])))  # "Studio11", "Sector 17"
-    if cta == "multi_choice_slot" or (plan and plan.cta == "multi_choice_slot"):
+    if cta == "multi_choice_slot" or (plan and (plan.cta == "multi_choice_slot" or plan.options)):
         extra |= {"1", "2"}
     if re.search(r"\b30[- ]day", low) and False:
         extra.add("30")

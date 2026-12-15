@@ -299,6 +299,6 @@ Public host pe deploy **nahi kiya**: ye owner ke account + paise ka kaam hai, au
 
 
 ## Phase 8 — Final checklist
-- `README.md` (1 page: pipeline, run, verify, deploy, **light-consent tradeoff**, **not-verified list**), `Dockerfile`, `.dockerignore`, `fly.toml`, `render.yaml`, `.env.example`, `.gitignore` (`.env` ignored), `submission.jsonl` (30 lines), `tests/` (266), `tools/` (smoke, load_test, run_pairs, llm_check), `bot.py` (`compose`), `conversation_handlers.py` (`respond`), `DESIGN_NOTES.md`.
+- `README.md` (1 page: pipeline, run, verify, deploy, **light-consent tradeoff**, **not-verified list**), `Dockerfile`, `.dockerignore`, `fly.toml`, `render.yaml`, `.env.example`, `.gitignore` (`.env` ignored), `submission.jsonl` (30 lines), `tests/` (316), `tools/` (smoke, load_test, run_pairs, llm_check, build_submission, grading, make_holdout), `bot.py` (`compose`), `conversation_handlers.py` (`respond`), `DESIGN_NOTES.md`.
 - `bot.compose` aur `conversation_handlers.respond` import ho jaate hain (check kiya).
 - **Abhi bhi owner se chahiye:** (1) Anthropic key + `LLM_MODEL` `.env` mein, phir `python tools/llm_check.py` — tab tak koi LLM wording / latency / judge score verified nahi; (2) `TEAM_NAME`, `TEAM_MEMBERS`, `CONTACT_EMAIL`; (3) hosting approval + budget.

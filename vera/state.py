@@ -66,6 +66,8 @@ class Conversation:
     decision: Any = None                      # the Decision behind our opening message (facts, plan, ctx)
     topic: Any = None                         # drafts.Topic built from it (or a synthetic one), cached
     stage: str = "opened"                     # opened | delivered (draft shown, waiting for CONFIRM) | done | closed
+    source: str = ""                          # who wrote the opening message: llm | fallback | cache
+    source_reason: str = ""                   # why it is a fallback (empty for llm / cache)
     other_count: int = 0                      # replies we could not classify
     auto_count: int = 0                       # canned replies in this thread (customer threads)
     bot: Any = None                           # BotState, set by the server
@@ -79,6 +81,7 @@ class BotState:
         self.merchants: dict = {}
         self.conversations: dict = {}
         self.used_keys: set = set()
+        self.sent_sources: dict = {}                 # counters only: {"llm": n, "fallback": n, "cache": n, "fallback_reasons": {...}}
         self.acted_triggers: set = set()
         self.customer_optouts: set = set()      # (merchant_id, customer_id) who said STOP
         self.inflight: dict = {}
@@ -107,6 +110,7 @@ class BotState:
         self.merchants.clear()
         self.conversations.clear()
         self.used_keys.clear()
+        self.sent_sources.clear()
         self.acted_triggers.clear()
         self.customer_optouts.clear()
         self.engine.cache.clear()

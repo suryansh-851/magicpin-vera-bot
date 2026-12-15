@@ -12,7 +12,7 @@ from typing import Optional
 from .context import Ctx, Plan
 from .evidence import (active_offers, catalog_entry, grade_perf, offer_allowed_on, offer_day_text, offer_days,
                        offer_price, text_has_foreign_city)
-from .levers import (Lever, beat_months, best_digest, compute_levers, digest_items, find_digest_item, first_sentence,
+from .levers import (Lever, beat_months, pending_thread, best_digest, compute_levers, digest_items, find_digest_item, first_sentence,
                      resolve_trigger_item, strengths, suggest_offer)
 from .normalize import (as_dict, as_list, as_num, as_str, count, dm, dmy, g, human_label, inr, pct, pct1,
                         time12, units, kaunsa, weekday_name, parse_dt)
@@ -75,7 +75,7 @@ def ask_for(ctx: Ctx, key: str, cta: str = "binary_yes_no", suggest: str = "") -
             fact(ctx, "suggested_offer", f"Suggestion (from the category catalog, not the merchant's offer): {sug}.",
                  "category.offer_catalog", True)
             q_en = f"Want me to draft a Google post around a {sug} offer?"
-            q_hl = f"Chahein toh {sug} offer ke saath ek Google post draft kar doon?"
+            q_hl = f"Chahein toh '{sug}' jaisa ek offer shuru karke uska Google post draft kar doon?"
         else:
             q_en = "Want me to draft a Google post with a simple service-plus-price offer?"
             q_hl = "Chahein toh ek simple service-plus-price offer ke saath Google post draft kar doon?"
@@ -116,7 +116,7 @@ def bare_plan(ctx: Ctx, angle: str) -> Plan:
     """Nothing verifiable to say beyond the trigger itself. Honest, short, and asks the merchant something."""
     p = Plan(angle=angle, cta="open_ended", lever="asking the merchant",
              evidence="unverifiable")
-    noun = {"dentists": "treatment", "salons": "service", "restaurants": "dish", "gyms": "class or plan",
+    noun = {"dentists": "treatment", "salons": "service", "restaurants": "dish", "gyms": "class",
             "pharmacies": "product"}.get(ctx.slug, "service")
     p.lead = ctx.hello(f"I'm looking at your {ctx.biz} listing and want to focus on what matters most this week.")
     p.ask = ctx.finish_ask(f"Which {noun} are customers asking about most right now?",
@@ -131,9 +131,16 @@ def plan_from_levers(ctx: Ctx, angle: str, lead_prefix: str = "", exclude: tuple
     levers = [l for l in compute_levers(ctx, include_plan=include_plan) if l.key not in exclude]
     if not levers:
         return bare_plan(ctx, angle)
+    if include_plan:                       # an expired plan is the biggest fact about this merchant: it leads, the numbers support it
+        lapsed = next((l for l in levers if l.key == "plan_lapsed"), None)
+        if lapsed is not None:
+            levers = [lapsed] + [l for l in levers if l is not lapsed]
     lead = levers[0]
+    if lead.key == "reach_gap":
+        levers = [l for l in levers if l.key not in ("views_up_calls_down", "views_gap", "ctr_gap", "views_down")]
     sups = [l for l in levers[1:] if l.key != lead.key][:n_support]
-    ask_lv = sups[-1] if sups else lead
+    # the ask solves the problem the lead names; only a generic lead ("draft a post") borrows the more specific support's ask
+    ask_lv = lead if lead.ask_key not in ("post_draft", "trend_post") else (sups[-1] if sups else lead)
     if ask_lv.ask_key == "offer_post" and not ctx.active_offers() and n_support >= 2:
         nolv = next((l for l in levers if l.key == "no_active_offer" and l not in sups and l is not lead), None)
         if nolv:
@@ -151,6 +158,9 @@ def plan_from_levers(ctx: Ctx, angle: str, lead_prefix: str = "", exclude: tuple
         add_lever_facts(ctx, s)
         p.supports.append(s.support or cap(s.lead))
         p.support_keys.append(s.facts[0][0] if s.facts else s.key)
+    if lead.key == "plan_lapsed" and "perf_dip_post_expiry" in ctx.signals() and p.supports:
+        fact(ctx, "dip_after_expiry", "The performance dip began after the plan expired.", "merchant.signals")
+        p.supports[0] = p.supports[0].rstrip(".") + " — the dip began after the plan lapsed."
     p.ask, _ = ask_for(ctx, ask_lv.ask_key, p.cta, ask_lv.suggest)
     p.notes.append(note or f"Lead is the strongest verifiable signal in the merchant's own data ({lead.why}).")
     return p
@@ -314,10 +324,10 @@ def plan_competitor(ctx: Ctx) -> Plan:
         p.lead = ctx.hello(opener(ctx, ("",), ("ek baat dhyan dene wali — ",)) + lead + " " +
                            ("I wouldn't match their price" if theirs else "I wouldn't react on price") + " — compete where you're strongest.")
     else:
-        fact(ctx, "competitor", "A new competitor has opened in the area (no name, distance or offer in the data).", "trigger.kind")
+        fact(ctx, "competitor", "A new competitor has opened (no name, location, distance or offer in the data).", "trigger.kind")
         p.lead_key = "competitor"
         p.lead = ctx.hello(opener(ctx, ("",), ("ek baat dhyan dene wali — ",)) +
-                           "a new competitor has opened nearby, but I wouldn't react on price — compete where you're strongest.")
+                           "a new competitor has opened, but I wouldn't react on price — compete where you're strongest.")
         p.notes.append("Placeholder payload: no competitor name, distance or offer is stated.")
     used = 0
     for score, key, text, fct, nums in sts:
@@ -355,6 +365,15 @@ def _other_metric_line(ctx: Ctx, gr: dict, want: str) -> Optional[str]:
         return (f"{cap(name)} are up {pct(val)}, so the slip is in {'visibility' if name == 'calls' else 'conversion'}, "
                 f"not {'demand' if name == 'calls' else 'interest'}.")
     return None
+
+
+def _performance_levers(ctx: Ctx) -> list:
+    """Supports for a performance message must connect to performance (offers, reach, conversion, posts). A subscription
+    lapse is used only when nothing performance-related is left, so the message never jumps from good numbers to 'renew'."""
+    skip = ("calls_down", "views_down", "views_up_calls_down")
+    allv = [l for l in compute_levers(ctx, include_plan=True) if l.key not in skip]
+    perf_only = [l for l in allv if l.key != "plan_lapsed"]
+    return (perf_only or allv)[:2]
 
 
 def plan_perf_dip(ctx: Ctx) -> Plan:
@@ -406,14 +425,21 @@ def plan_perf_dip(ctx: Ctx) -> Plan:
     p = plan_from_levers(ctx, f"perf_dip.{ev}", exclude=("calls_down", "views_down", "views_up_calls_down"), n_support=2,
                          lead_prefix="", note="")
     if ups and gr["grade"] in ("contradicted", "weak"):
-        lead_dip = f"a dip alert came up for your profile, but your own numbers don't show one: {' and '.join(ups)} this week."
+        lead_dip = f"{' and '.join(ups)} this week."
         p.lead = ctx.hello(lead_dip)
         p.lead_key = "views_7d" if pf["v7"] is not None else "calls_7d"
         p.lead_numbers = [pct(x).rstrip("%") for x in (pf["v7"], pf["c7"]) if x is not None]
         p.evidence = ev
         p.tick_skip = "trigger_contradicted_by_data" if gr["grade"] == "contradicted" else None
         p.lever = "reciprocity (good news first) + specificity (the real gap)"
-        p.notes = [f"Trigger said perf_dip but merchant delta_7d says {' and '.join(ups)}: {ev}. Told the merchant so, then pivoted to the real gap ({p.support_keys[0] if p.support_keys else 'merchant data'})."]
+        lv = _performance_levers(ctx)
+        for l in lv:
+            add_lever_facts(ctx, l)
+        if lv:
+            p.supports = [l.support or cap(l.lead) for l in lv]
+            p.support_keys = [l.facts[0][0] if l.facts else l.key for l in lv]
+            p.ask, _ = ask_for(ctx, lv[0].ask_key, p.cta, lv[0].suggest)
+        p.notes = [f"Trigger said perf_dip but merchant delta_7d says {' and '.join(ups)}: {ev}. The message does not repeat the false alarm; it leads with the real numbers and pivots to the real gap ({p.support_keys[0] if p.support_keys else 'merchant data'})."]
     return p
 
 
@@ -442,7 +468,6 @@ def plan_perf_spike(ctx: Ctx) -> Plan:
         return p
     pf = gr["pf"]
     ev = gr["grade"]
-    p = plan_from_levers(ctx, f"perf_spike.{ev}", exclude=("calls_down", "views_down", "views_up_calls_down"), n_support=1)
     small = []
     if pf["c7"] is not None and pf["c7"] > 0:
         small.append(f"calls are up {pct(pf['c7'])}")
@@ -450,13 +475,22 @@ def plan_perf_spike(ctx: Ctx) -> Plan:
     if pf["v7"] is not None and pf["v7"] > 0:
         small.append(f"views up {pct(pf['v7'])}")
         fact(ctx, "views_7d", f"Views are up {pct(pf['v7'])} in the last 7 days.", P + ".views_pct")
-    if ev == "weak" and small:
-        p.supports.insert(0, f"The week was a small uptick, not a spike: {' and '.join(small)}.")
-        p.support_keys.insert(0, "calls_7d")
-        p.supports = p.supports[:2]
+    p = plan_from_levers(ctx, f"perf_spike.{ev}", exclude=("calls_down", "views_down", "views_up_calls_down"), n_support=2)
+    if small:
+        # the merchant's real week leads (never the word "spike"); the strongest verifiable levers support it
+        lv = _performance_levers(ctx)
+        for l in lv:
+            add_lever_facts(ctx, l)
+        p.lead = ctx.hello(f"{' and '.join(small)} this week.")
+        p.lead_key = "calls_7d" if pf["c7"] else "views_7d"
+        p.lead_numbers = [pct(x).rstrip("%") for x in (pf["c7"], pf["v7"]) if x is not None and x > 0]
+        if lv:
+            p.supports = [l.support or cap(l.lead) for l in lv]
+            p.support_keys = [l.facts[0][0] if l.facts else l.key for l in lv]
+            p.ask, _ = ask_for(ctx, lv[0].ask_key, p.cta, lv[0].suggest)
     p.evidence = ev
     p.tick_skip = "trigger_contradicted_by_data" if ev == "contradicted" else None
-    p.notes = [f"Trigger said perf_spike but the merchant's own delta_7d is {ev}; did not oversell it. Led with the strongest verifiable lever instead ({p.support_keys[-1] if p.support_keys else 'merchant data'})."]
+    p.notes = [f"Trigger said perf_spike but the merchant's own delta_7d is {ev}; the message states the real week and does not oversell it, then leads into the strongest verifiable lever ({p.support_keys[0] if p.support_keys else 'merchant data'})."]
     return p
 
 
@@ -520,7 +554,7 @@ def plan_milestone(ctx: Ctx) -> Plan:
     pl = ctx.payload
     metric, now_v, goal = as_str(pl.get("metric")), as_num(pl.get("value_now")), as_num(pl.get("milestone_value"))
     if ctx.placeholder or now_v is None or goal is None:
-        p = plan_from_levers(ctx, "milestone.placeholder", n_support=1,
+        p = plan_from_levers(ctx, "milestone.placeholder", n_support=1, exclude=("calls_down", "views_down", "views_up_calls_down"),
                              note="The milestone trigger carried no metric or value, so I did not invent one; the lead is the strongest verifiable number on the merchant's own profile.")
         p.evidence = "unverifiable"
         return p
@@ -676,7 +710,7 @@ def plan_renewal(ctx: Ctx) -> Plan:
 
 
 def plan_curious(ctx: Ctx) -> Plan:
-    noun = {"dentists": "treatment", "salons": "service", "restaurants": "dish", "gyms": "class or plan",
+    noun = {"dentists": "treatment", "salons": "service", "restaurants": "dish", "gyms": "class",
             "pharmacies": "product"}.get(ctx.slug, "service")
     themes = sorted([as_dict(t) for t in as_list(ctx.merchant.get("review_themes")) if as_str(as_dict(t).get("sentiment")) == "pos"
                      and (as_num(as_dict(t).get("occurrences_30d")) or 0) >= 3 and as_str(as_dict(t).get("common_quote"))],
@@ -689,19 +723,54 @@ def plan_curious(ctx: Ctx) -> Plan:
         fact(ctx, "guess", f"{n} reviews in 30 days say things like \"{q}\".", "merchant.review_themes")
         guess = f"{n} reviews this month say things like \"{q}\"."
         p.lead_numbers = [n]
-    elif len(offers) >= 2:
-        a, b = as_str(offers[0].get("title")), as_str(offers[1].get("title"))
-        fact(ctx, "guess", f"Active offers: {a}; {b}.", "merchant.offers")
-        guess = f"Your live offers are {a} and {b}."
-    elif offers:
-        a = as_str(offers[0].get("title"))
-        fact(ctx, "guess", f"Active offer: {a}.", "merchant.offers")
-        guess = f"Your live offer is {a}."
     else:
         guess = ""
+        tr = next((l for l in compute_levers(ctx) if l.key == "trend"), None)      # a real search trend is the best hook for "what are they asking?"
+        if tr:
+            add_lever_facts(ctx, tr)
+            guess = cap(tr.lead)
+            p.lead_numbers = list(tr.lead_numbers)
+        elif len(offers) >= 2:
+            a, b = as_str(offers[0].get("title")), as_str(offers[1].get("title"))
+            fact(ctx, "guess", f"Active offers: {a}; {b}.", "merchant.offers")
+            guess = f"Your live offers are {a} and {b}."
+        elif offers:
+            a = as_str(offers[0].get("title"))
+            fact(ctx, "guess", f"Active offer: {a}.", "merchant.offers")
+            guess = f"Your live offer is {a}."
+        else:                                                                      # never a bare question: anchor it on the merchant's own best number
+            sts = [x for x in strengths(ctx) if x[1] not in ("offers",)][:1]
+            for score, key, text, fct, nums in sts:
+                ctx.facts.add(fct[0], fct[1], fct[2])
+                guess = cap(text) + "."
+                p.lead_numbers = [str(n) for n in nums][:2]
     p.lead_key = "guess" if guess else ""
-    promise = ctx.pick(["I'll turn your answer into a ready-to-post Google update and a short WhatsApp reply for price questions.",
-                        "I'll turn your answer into a Google post plus a reply you can paste when customers ask about pricing."], "pr")
+    th = pending_thread(ctx)
+    if th:
+        said = th["merchant_said"].replace("?", "").strip()
+        prop = th["proposal"].replace("?", "").strip()
+        fact(ctx, "thread", f"The merchant's last message was \"{said}\"" + (f", in reply to Vera's offer to {prop}." if prop else ".") + " Vera has not answered yet.",
+             "merchant.conversation_history")
+        p.lead_key = "thread"
+        p.lead_numbers = []                        # the thread lead quotes words, not the guess numbers above
+        lead_t = (f"you asked \"{said}\" about my offer to {prop} — I owe you that answer." if prop
+                  else f"you last wrote \"{said}\" — I owe you a reply.")
+        p.lead = ctx.hello(opener(ctx, ("",), ("ek baat pending hai — ",)) + lead_t)
+        p.supports = []
+        p.support_keys = []
+        if offers:
+            a = as_str(offers[0].get("title"))
+            fact(ctx, "base_offer", f"Active offer: {a}.", "merchant.offers")
+            p.supports.append(f"I'd build it on your live offer, {a}.")
+            p.support_keys.append("base_offer")
+        p.ask = ctx.finish_ask("Reply with the one thing you want it to include and I'll send you the draft.",
+                               "Bas ek cheez bata dijiye jo usme honi chahiye, main draft bhej dunga.", "open_ended")
+        p.lever = "continuity (an unanswered yes) + effort externalisation"
+        p.evidence = "confirmed"
+        p.notes.append("The merchant's last message in the conversation history is unanswered, so this follow-up pays that off instead of starting a new topic.")
+        return p
+    promise = ctx.pick(["I'll turn your answer into a ready-to-post Google update you can use this week.",
+                        "I'll turn your answer into a Google post you can publish as it is."], "pr")
     q_en = f"Which {noun} are customers asking about most this week?"
     q_hl = f"Is hafte customers sabse zyada {kaunsa(noun)} {noun} pooch rahe hain?"
     if guess:
@@ -729,6 +798,8 @@ def plan_festival(ctx: Ctx) -> Plan:
         break
     p = Plan(angle="festival_upcoming", cta="open_ended", lever="specificity + planning ahead (no promo push)")
     offers = ctx.active_offers()
+    plan_window = ""
+    live_window = ""
     if fest and days is not None:
         fact(ctx, "festival", f"{fest} falls on {dmy(date) if parse_dt(date) else date}, {units(days, 'day')} from now.", "trigger.payload")
         p.lead_key = "festival"
@@ -745,11 +816,41 @@ def plan_festival(ctx: Ctx) -> Plan:
             p.notes.append("Festival is more than 120 days away: held back in /tick, kept for offline compose.")
         p.lead = ctx.hello(opener(ctx, ("",), ("ek advance heads-up — ",)) + lead)
     else:
+        low = next((as_dict(b) for b in as_list(ctx.category.get("seasonal_beats"))
+                    if re.search(r"lowest|slowdown|slow|dip|retention", as_str(as_dict(b).get("note")), re.I)), None)
         fact(ctx, "festival", "A festival-season trigger fired, but the payload names no festival or date.", "trigger.kind")
         p.lead_key = "festival"
-        p.lead = ctx.hello("a festival period is coming up" + (", and for a " + ctx.noun + " it's a stretch worth planning for." if beat else "."))
         p.evidence = "unverifiable"
-        p.notes.append("Placeholder: no festival name or date in the payload, so none is stated; the support is the category's own seasonal pattern.")
+        if beat and low:
+            fact(ctx, "beat_low", f"{as_str(low.get('month_range'))}: {as_str(low.get('note'))}.", "category.seasonal_beats")
+            fact(ctx, "beat", f"{as_str(beat.get('month_range'))}: {as_str(beat.get('note'))}.", "category.seasonal_beats")
+            clause = lambda b: as_str(b.get("note")).split(" — ")[0].strip()
+            p.lead = ctx.hello(f"for a {ctx.noun}, {as_str(low.get('month_range'))} is the {clause(low)}, so retention comes first, "
+                               f"and {as_str(beat.get('month_range'))} is the {clause(beat)}.")
+            p.support_keys.append("beat_low")
+            p.notes.append("Placeholder: the trigger names no festival, so none is stated and no festive promo is pushed; the lead is the category's own seasonal map (retention window vs festive window).")
+            plan_window = as_str(beat.get("month_range"))
+            beat = None                                    # already in the lead; do not repeat it as a support
+        else:
+            p.lead = ctx.hello("a festival-season alert came in, but it names no festival or date." if not beat else
+                               f"for a {ctx.noun}, {as_str(beat.get('month_range'))} is {lower_first(as_str(beat.get('note')))}.")
+            p.notes.append("Placeholder: no festival name or date in the payload, so none is stated.")
+            if beat:
+                fact(ctx, "beat", f"{as_str(beat.get('month_range'))}: {as_str(beat.get('note'))}.", "category.seasonal_beats")
+                p.support_keys.append("beat")
+            plan_window = as_str(beat.get("month_range")) if beat else ""
+            beat = None                                    # already in the lead
+    if fest and days is not None and days > 60 and ctx.ref_date is not None:
+        cur = next((as_dict(b) for b in as_list(ctx.category.get("seasonal_beats"))
+                    if re.search(r"festival|wedding|bridal", as_str(as_dict(b).get("note")), re.I)
+                    and ctx.ref_date.month in beat_months(as_str(as_dict(b).get("month_range")))), None)
+        if cur:
+            fact(ctx, "beat_now", f"{as_str(cur.get('month_range'))}: {as_str(cur.get('note'))}.", "category.seasonal_beats")
+            p.supports.append(f"Meanwhile, {as_str(cur.get('month_range'))} is {lower_first(as_str(cur.get('note')))}.")
+            p.support_keys.append("beat_now")
+            live_window = as_str(cur.get("month_range"))
+            p.notes.append("The reference date (the trigger's date minus days_until) falls inside a live festive/bridal window: the festival stays the lead (that is the trigger), and the live window is the first support.")
+            beat = None
     if beat:
         fact(ctx, "beat", f"{as_str(beat.get('month_range'))}: {as_str(beat.get('note'))}.", "category.seasonal_beats")
         p.supports.append(f"In your category, {as_str(beat.get('month_range'))} is {lower_first(as_str(beat.get('note')))}.")
@@ -759,6 +860,12 @@ def plan_festival(ctx: Ctx) -> Plan:
         fact(ctx, "live_offers", f"Active offers: {titles}.", "merchant.offers")
         p.supports.append(f"Your live offers ({titles}) are the natural base to build on.")
         p.support_keys.append("live_offers")
+    elif not fest and plan_window:
+        st = [x for x in strengths(ctx) if x[1] in ("views_above", "calls_above")][:1]       # a real strength to build the plan on
+        for score, key, text, fct, nums in st:
+            ctx.facts.add(fct[0], fct[1], fct[2])
+            p.supports.append(f"A strength to build the plan on: {text}.")
+            p.support_keys.append(fct[0])
     else:
         ytd = as_num(ctx.aggregate().get("total_unique_ytd"))
         if ytd and ytd >= 20:
@@ -766,6 +873,20 @@ def plan_festival(ctx: Ctx) -> Plan:
             p.supports.append(f"You've already served {count(ytd)} unique customers this year, which is the audience a festival-window plan would go to first.")
             p.support_keys.append("ytd_customers")
     p.supports = p.supports[:2]
+    if fest and live_window and offers:
+        p.ask = ctx.finish_ask(f"Want me to draft a post for the {live_window} window around your live offers?",
+                               f"Chahein toh {live_window} window ke liye aapke live offers ke saath ek post draft kar doon?", "binary_yes_no")
+        p.cta = "binary_yes_no"
+        return p
+    if plan_window and not fest:
+        ytd2 = as_num(ctx.aggregate().get("total_unique_ytd"))
+        if ytd2 and ytd2 >= 20:
+            fact(ctx, "ytd_customers", f"{count(ytd2)} unique customers so far this year.", "merchant.customer_aggregate.total_unique_ytd")
+        who = f"those {count(ytd2)} customers" if ytd2 and ytd2 >= 20 else f"your {ctx.cust_noun}"      # the field counts unique customers, so say customers
+        p.ask = ctx.finish_ask(f"Want me to sketch a simple retention push for {who} and a plan for the {plan_window} window?",
+                               f"Chahein toh {who} ke liye ek simple retention push aur {plan_window} window ka plan sketch kar doon?", "binary_yes_no")
+        p.cta = "binary_yes_no"
+        return p
     p.ask = ctx.finish_ask("Want me to sketch a simple festival-window plan around what you already offer?" if offers
                            else "Want me to sketch a simple festival-window plan with one offer you can run?",
                            "Chahein toh festival window ke liye ek simple plan sketch kar doon?", "open_ended")

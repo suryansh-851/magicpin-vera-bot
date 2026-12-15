@@ -39,6 +39,10 @@ class Decision:
     tick_skip: Optional[str] = None         # skip in /tick only
     validation: list = field(default_factory=list)
     source: str = "fallback"                # who wrote d.body: "fallback" | "llm" | "cache"
+    source_reason: str = ""                 # WHY it is a fallback (llm_disabled, llm_error:rate_limited, validator_rejected: ...)
+    provider: str = ""                      # provider + model that wrote an LLM body
+    model: str = ""
+    candidates: dict = field(default_factory=dict)   # candidate scores when several were generated
 
     @property
     def sendable(self) -> bool:
@@ -89,8 +93,8 @@ def _rationale(ctx: Ctx, plan: Plan, pb: playbooks.Playbook, consent: str, reaso
     return re.sub(r"\s+", " ", " ".join(bits)).strip()
 
 
-def decide(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None) -> Decision:
-    ctx = Ctx(sanitize(category), sanitize(merchant), sanitize(trigger), sanitize(customer) if customer else None)
+def decide(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None, now=None) -> Decision:
+    ctx = Ctx(sanitize(category), sanitize(merchant), sanitize(trigger), sanitize(customer) if customer else None, now=now)
     has_customer = bool(customer) or bool(ctx.cid)
     pb = playbooks.get(ctx.kind, has_customer)
     who = pb.who

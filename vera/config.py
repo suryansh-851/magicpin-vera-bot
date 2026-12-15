@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import Optional
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -48,15 +49,30 @@ def _b(name: str, default: bool) -> bool:
 
 @dataclass
 class Config:
-    # --- LLM (Anthropic) ---
+    # --- LLM: primary provider (+ optional backup). Providers: gemini | groq | openai_compat | anthropic ---
+    llm_provider: str = "anthropic"
     llm_api_key: str = ""
-    llm_model: str = ""                 # e.g. claude-haiku-5-5 (set in env; never hard-code a retired name)
-    llm_effort: str = "low"             # low | medium | high ... (thinking depth / spend)
-    llm_timeout_s: float = 6.0          # per request
-    llm_max_retries: int = 1            # SDK-level retries (429/5xx); keep small, we have a deadline
+    llm_model: str = ""                 # e.g. gemini-3.5-flash-lite (set in env; never hard-code a retired name)
+    llm_base_url: str = ""              # OpenAI-compatible providers only (gemini / groq have built-in defaults)
+    llm_temperature: Optional[float] = 0.0   # sent only to OpenAI-compatible providers; dropped once if the API rejects it
+    llm_effort: str = "low"             # reasoning effort (thinking depth); dropped once if the API rejects it
+    llm_timeout_s: float = 6.0          # total budget of one LLM call, including any 429 wait and the backup attempt
+    llm_max_retries: int = 1            # SDK-level retries (Anthropic only)
     llm_concurrency: int = 8            # parallel LLM calls (a tick may compose 20 messages)
-    llm_max_tokens: int = 500
-    llm_structured: bool = True         # use output_config.format (JSON schema)
+    llm_max_tokens: int = 3000          # leaves room for thinking tokens as well as the JSON answer
+    llm_structured: bool = True         # ask for JSON mode / structured output
+    llm_rpm: float = 0.0                # pacing: max requests per minute for the primary (0 = unpaced)
+    llm_rpd: int = 0                    # soft daily cap for the primary (0 = none); the provider's own 429 is the real limit
+    llm_429_wait_s: float = 90.0        # longest single wait on a 429 (still inside the call's total budget)
+    llm_candidates: int = 1             # candidates per message (offline tools use 3; the live server keeps 1)
+    # backup provider, used when the primary is rate-limited / down
+    backup_provider: str = ""
+    backup_api_key: str = ""
+    backup_model: str = ""
+    backup_base_url: str = ""
+    backup_rpm: float = 0.0
+    # persistent cache of LLM answers: offline tools only. The live server never writes it (nothing may survive teardown).
+    llm_cache_path: str = ""
     # --- server ---
     tick_deadline_s: float = 8.0        # hard deadline for /v1/tick (after it, fallback text is used)
     reply_deadline_s: float = 8.0
@@ -79,18 +95,74 @@ class Config:
         return bool(self.llm_api_key and self.llm_model)
 
 
+# Verified against the providers' own docs (Dec 2026). Models stay overridable: LLM_MODEL / LLM_BACKUP_MODEL.
+PROVIDERS = {
+    "gemini": {"base": "https://generativelanguage.googleapis.com/v1beta/openai/", "model": "gemini-3.5-flash-lite",
+               "key_env": "GEMINI_API_KEY", "rpm": 10.0, "prefix": "gemini"},
+    "groq": {"base": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b",
+             "key_env": "GROQ_API_KEY", "rpm": 4.0, "prefix": ""},      # free tier is token-limited (~8K TPM), so few requests
+}
+
+
+def _provider_setup(name: str, model_env: str, base_env: str, rpm_env: str, explicit_key: str = "") -> dict:
+    d = PROVIDERS.get(name, {})
+    model = os.environ.get(model_env, "").strip()
+    if name == "groq" and model.lower().startswith("gemini"):
+        model = ""                                  # a Gemini model name makes no sense on Groq
+    if name == "gemini" and model and not model.lower().startswith("gemini"):
+        model = ""
+    return {"provider": name,
+            "key": os.environ.get(d.get("key_env", ""), "") or explicit_key,
+            "model": model or d.get("model", ""),
+            "base": os.environ.get(base_env, "") or d.get("base", ""),
+            "rpm": _f(rpm_env, d.get("rpm", 0.0))}
+
+
 def load() -> Config:
     _load_dotenv(os.path.join(_ROOT, ".env"))
     members = [m.strip() for m in os.environ.get("TEAM_MEMBERS", "").split(",") if m.strip()]
+    legacy_key = os.environ.get("LLM_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", "")
+    explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    if explicit:
+        primary = explicit
+    elif os.environ.get("GEMINI_API_KEY"):
+        primary = "gemini"
+    elif os.environ.get("GROQ_API_KEY"):
+        primary = "groq"
+    else:
+        primary = "anthropic"
+    if primary in PROVIDERS:
+        pr = _provider_setup(primary, "LLM_MODEL", "LLM_BASE_URL", "LLM_RPM", explicit_key=legacy_key if explicit else "")
+    else:                                           # anthropic or a generic OpenAI-compatible endpoint
+        pr = {"provider": primary, "key": legacy_key, "model": os.environ.get("LLM_MODEL", ""),
+              "base": os.environ.get("LLM_BASE_URL", ""), "rpm": _f("LLM_RPM", 0.0)}
+    backup = os.environ.get("LLM_BACKUP_PROVIDER", "").strip().lower()
+    if not backup:
+        other = {"gemini": "groq", "groq": "gemini"}.get(primary, "")
+        if other and os.environ.get(PROVIDERS[other]["key_env"]):
+            backup = other
+    bk = _provider_setup(backup, "LLM_BACKUP_MODEL", "LLM_BACKUP_BASE_URL", "LLM_BACKUP_RPM") if backup in PROVIDERS else \
+        {"provider": "", "key": "", "model": "", "base": "", "rpm": 0.0}
+    temp_raw = os.environ.get("LLM_TEMPERATURE", "0").strip().lower()
     return Config(
-        llm_api_key=os.environ.get("LLM_API_KEY") or os.environ.get("ANTHROPIC_API_KEY", ""),
-        llm_model=os.environ.get("LLM_MODEL", ""),
+        llm_provider=pr["provider"],
+        llm_api_key=pr["key"],
+        llm_model=pr["model"],
+        llm_base_url=pr["base"],
+        llm_temperature=None if temp_raw in ("", "none", "off") else _f("LLM_TEMPERATURE", 0.0),
         llm_effort=os.environ.get("LLM_EFFORT", "low"),
         llm_timeout_s=_f("LLM_TIMEOUT_S", 6.0),
         llm_max_retries=_i("LLM_MAX_RETRIES", 1),
         llm_concurrency=max(1, _i("LLM_CONCURRENCY", 8)),
-        llm_max_tokens=_i("LLM_MAX_TOKENS", 500),
+        llm_max_tokens=_i("LLM_MAX_TOKENS", 3000),
         llm_structured=_b("LLM_STRUCTURED", True),
+        llm_rpm=pr["rpm"],
+        llm_rpd=_i("LLM_RPD", 0),
+        llm_429_wait_s=_f("LLM_429_WAIT_S", 90.0),
+        llm_candidates=max(1, _i("LLM_CANDIDATES", 1)),
+        backup_provider=bk["provider"], backup_api_key=bk["key"], backup_model=bk["model"],
+        backup_base_url=bk["base"], backup_rpm=bk["rpm"],
+        llm_cache_path=os.environ.get("LLM_CACHE_PATH", ""),
         tick_deadline_s=_f("TICK_DEADLINE_S", 8.0),
         reply_deadline_s=_f("REPLY_DEADLINE_S", 8.0),
         precompose=_b("PRECOMPOSE", True),
