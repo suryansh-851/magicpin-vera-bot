@@ -1,0 +1,114 @@
+"""Everything the running bot remembers. One process, in memory, wiped by /v1/teardown.
+
+  store           versioned contexts (category / merchant / customer / trigger)
+  merchants       per-merchant conversation state (opt-out, waits, auto-reply counter, last proactive time)
+  conversations   every conversation we started (needed by /v1/reply)
+  used_keys       (merchant, customer, suppression_key) already sent: never reused
+  acted_triggers  trigger ids already turned into a message
+  inflight        background pre-compose tasks, keyed by cache key
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from .config import Config
+from .engine import Engine
+from .store import ContextStore
+
+
+def parse_now(value: Any) -> Optional[dt.datetime]:
+    """The judge's clock ('now', 'received_at'). Always timezone-aware UTC, or None when it is not a timestamp."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    t = value.strip().replace("Z", "+00:00")
+    try:
+        d = dt.datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.astimezone(dt.timezone.utc)
+
+
+@dataclass
+class MerchantState:
+    last_proactive_at: Optional[dt.datetime] = None
+    unanswered: int = 0                       # our proactive messages since the merchant last replied
+    opt_out_until: Optional[dt.datetime] = None
+    wait_until: Optional[dt.datetime] = None
+    auto_reply_count: int = 0                 # canned replies in a row, across ALL conversations of this merchant
+    last_auto_text: str = ""
+    last_auto_at: Optional[dt.datetime] = None
+    language: str = ""                        # "en" | "hinglish": what the merchant last wrote in
+    recent_texts: list = field(default_factory=list)    # normalised merchant messages (to spot the same canned text again)
+    recent_bodies: list = field(default_factory=list)   # bodies we sent as replies (never send one twice)
+
+
+@dataclass
+class Conversation:
+    id: str
+    merchant_id: str
+    customer_id: Optional[str]
+    trigger_id: str
+    kind: str
+    send_as: str
+    cta: str
+    plan: Any = None                          # the Plan that produced the opening message
+    history: list = field(default_factory=list)   # [{"from": "vera"|"merchant"|"customer", "body": str, "ts": str}]
+    turn: int = 1
+    ended: bool = False
+    closed_by: str = ""                       # stop | hostile | auto | decline | wrap  (decides what may reopen it)
+    pending: dict = field(default_factory=dict)   # {"slots": ["Wed, 5 Nov, 6pm", ...], "draft": "...", "family": "post"}
+    merchant_state: Any = None                # set by the server before respond() is called
+    decision: Any = None                      # the Decision behind our opening message (facts, plan, ctx)
+    topic: Any = None                         # drafts.Topic built from it (or a synthetic one), cached
+    stage: str = "opened"                     # opened | delivered (draft shown, waiting for CONFIRM) | done | closed
+    other_count: int = 0                      # replies we could not classify
+    auto_count: int = 0                       # canned replies in this thread (customer threads)
+    bot: Any = None                           # BotState, set by the server
+
+
+class BotState:
+    def __init__(self, cfg: Config, engine: Optional[Engine] = None) -> None:
+        self.cfg = cfg
+        self.engine = engine or Engine(cfg)
+        self.store = ContextStore()
+        self.merchants: dict = {}
+        self.conversations: dict = {}
+        self.used_keys: set = set()
+        self.acted_triggers: set = set()
+        self.customer_optouts: set = set()      # (merchant_id, customer_id) who said STOP
+        self.inflight: dict = {}
+        self.last_tick_seq = 0
+        self.clock: Optional[dt.datetime] = None   # latest judge timestamp seen
+
+    def merchant(self, merchant_id: str) -> MerchantState:
+        ms = self.merchants.get(merchant_id)
+        if ms is None:
+            ms = self.merchants[merchant_id] = MerchantState()
+        return ms
+
+    def observe_clock(self, d: Optional[dt.datetime]) -> None:
+        if d and (self.clock is None or d > self.clock):
+            self.clock = d
+
+    def reset(self) -> None:
+        """/v1/teardown: nothing may survive."""
+        for t in list(self.inflight.values()):
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        self.inflight.clear()
+        self.store.clear()
+        self.merchants.clear()
+        self.conversations.clear()
+        self.used_keys.clear()
+        self.acted_triggers.clear()
+        self.customer_optouts.clear()
+        self.engine.cache.clear()
+        self.last_tick_seq = 0
+        self.clock = None

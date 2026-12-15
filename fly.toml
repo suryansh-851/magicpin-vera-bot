@@ -1,0 +1,30 @@
+# Fly.io: `fly launch --no-deploy --copy-config` then `fly secrets set LLM_API_KEY=... LLM_MODEL=...` then `fly deploy`.
+# Change `app` to a unique name. Keep exactly ONE machine: the bot holds its state in memory.
+app = "vera-bot-CHANGE-ME"
+primary_region = "bom"
+
+[build]
+
+[env]
+  PORT = "8080"
+  TEAM_NAME = "CHANGE ME"
+  TEAM_MEMBERS = "CHANGE ME"
+  CONTACT_EMAIL = "CHANGE ME"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"      # always on: a stopped machine fails the judge's healthz
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/v1/healthz"
+    interval = "30s"
+    timeout = "3s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
