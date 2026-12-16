@@ -1,67 +1,70 @@
-# Vera bot — magicpin AI Challenge entry
+# Vera bot for the magicpin AI Challenge
 
-A single always-on FastAPI process that writes WhatsApp messages to merchants (`send_as: vera`) and, on the merchant's behalf, to their customers (`merchant_on_behalf`), and holds multi-turn conversations.
+Vera composes merchant and customer WhatsApp messages from four versioned contexts. A rules engine ranks opportunities and builds a fact sheet and a complete message. Gemini or Groq can refine the wording. Validated alternatives compete with the deterministic draft, which is available inside the request deadline. An optional local verifier links new claims to facts and can veto a rewrite. Replies use a state machine for acceptance, objections, scheduling, auto-replies and opt-outs.
 
-## How it works (one pipeline, same code for tests and server)
-
-```
-/v1/context -> versioned in-memory store -> decision engine (code) -> fact sheet
-            -> LLM writer (strict JSON; Gemini Flash-Lite free tier, Groq backup) -> validator (one retry)
-            -> deterministic fallback -> cache
-```
-
-* **Code decides, the LLM only words it.** `vera/decide.py` picks the angle, lead fact and ask and builds a complete fallback message *before* any LLM call. The LLM is an upgrade, never a dependency, and **nothing falls back silently**: every composed message records `source` (`llm` / `fallback` / `cache`) and the reason when it is a fallback (`llm_disabled`, `llm_error:rate_limited`, `validator_rejected: …`).
-* **Free-tier LLM layer** (`vera/llm.py`): Gemini (`gemini-3.5-flash-lite`) over its OpenAI-compatible endpoint, Groq `openai/gpt-oss-120b` as backup, plain `httpx`, temperature 0 (dropped once if a provider rejects it), paced per provider, a 429 is waited out (`Retry-After` / `retryDelay`), a daily-quota 429 parks that provider for an hour and the backup answers.
-* **Every number, date, price and name comes from the pushed context** (or simple arithmetic on it). `vera/validator.py` rejects invented numbers, URLs, taboo words, action claims ("I've sent it") and text too close to the case-study examples. The rationale is built from the actual decision, not by the LLM.
-* **Replies** (`/v1/reply`) use a deterministic intent classifier (stop, auto-reply, later, commit, decline, off-topic, question…) with per-merchant memory: auto-reply ladder send → wait 24 h → end, 30-day opt-out on stop, draft-then-`CONFIRM` on "let's do it".
-* `bot.compose(category, merchant, trigger, customer=None) -> {body, cta, send_as, suppression_key, rationale}` is the public function; `conversation_handlers.respond(state, merchant_message)` is the reply entry.
-
-## Run
+## Run locally
 
 ```bash
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-cp .env.example .env          # optional; without GEMINI_API_KEY / GROQ_API_KEY the deterministic composer answers
-uvicorn server:app --port 8080 --workers 1
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+cp -n .env.example .env
+uvicorn server:app --host 127.0.0.1 --port 8080 --workers 1
 ```
 
-`GEMINI_API_KEY` (primary) and `GROQ_API_KEY` (backup) are read from the environment or a git-ignored `.env`; they are never committed or logged. (`LLM_PROVIDER=anthropic` + `LLM_API_KEY` + `LLM_MODEL` still works, but is paid.) `TEAM_NAME`, `TEAM_MEMBERS`, `CONTACT_EMAIL` fill `/v1/metadata`.
+Set `GEMINI_API_KEY` and optionally `GROQ_API_KEY` in the ignored `.env`. An empty configuration uses deterministic messages. Provider models, pacing, deadlines and team metadata are configured in [.env.example](.env.example). Place the organizer's `dataset/`, `expanded/`, and `judge_simulator.py` beside the code for local evaluation. The service starts with empty state.
 
-## Verify
+## Verify and regenerate
 
 ```bash
-pytest -q                                       # 316 tests: contract, versioning, every data trap, every examples scenario, replies, provider layer (mock HTTP)
-python tools/run_pairs.py --write               # regenerates submission.jsonl (30 lines) with the validator on each
-python tools/smoke.py http://localhost:8080     # end-to-end against a running bot (local or public URL)
-python tools/load_test.py http://localhost:8080 # 20 triggers/tick at 10 rps
-python tools/llm_check.py                       # real LLM round-trip + 3 sample lines; exit code != 0 if ANY line is a template
-python tools/build_submission.py --strict       # offline: real LLM, 3 candidates/message, paced, disk-cached; reports llm vs fallback count
-python tools/grading.py packets|calibration|aggregate   # independent-grader kit (see DESIGN_NOTES.md, Phase 9)
+pytest -q
+python tools/run_pairs.py
+python tools/smoke.py http://127.0.0.1:8080
+python tools/load_test.py http://127.0.0.1:8080 --seconds 30 --rps 10 --per-tick 20
+python tools/llm_check.py
+VERA_DISABLE_DOTENV=1 python tools/build_submission.py --no-llm
 ```
 
-(Tests read the challenge's `expanded/` and `dataset/` folders, which are not shipped in the Docker image on purpose: the bot never preloads data.)
+The writer probe sends three self-contained fictional scenarios and records provider status, quota headers and attempted HTTP requests. The organizer's simulator uses wall-clock time with historical triggers. Start a separate bot in fixture replay mode and give the simulator its own local model.
+
+```bash
+# Bot terminal
+VERA_DISABLE_DOTENV=1 VERA_REPLAY_EXPIRED_FIXTURES=1 uvicorn server:app --host 127.0.0.1 --port 8081 --workers 1
+# Local judge model terminal
+llama-server -m /path/to/qwen3-4b-instruct.gguf --alias qwen3-4b-judge --host 127.0.0.1 --port 18945 --ctx-size 4096 --parallel 1 --reasoning off
+# Local Ollama adapter terminal
+mkdir -p WORK
+python tools/serve_local_judge.py --scores WORK/simulator-scores.jsonl
+# Evaluation terminal
+python tools/run_simulator.py http://127.0.0.1:8081 --provider ollama --model qwen3-4b-judge --ollama-url http://127.0.0.1:18942 --scenario full_evaluation
+curl -fsS -X POST http://127.0.0.1:8081/v1/teardown
+python tools/run_simulator.py http://127.0.0.1:8081 --provider ollama --model qwen3-4b-judge --ollama-url http://127.0.0.1:18942 --scenario all
+```
+
+**378 tests passed.** The canonical sweep found zero validator flags. Two dedicated localhost fallback runs at 10 requests per second recorded tick p95 of 42 ms and 71 ms. [Evaluation and trade-offs](DESIGN_NOTES.md#round-4-decision-architecture)
+
+The reproducible submission has 24 validated deterministic messages and six explicit suppressions across 30 rows. Suppressed rows retain their test IDs, empty bodies and rationales. The live server can still use Gemini or Groq to refine eligible messages. [Submission](submission.jsonl) · [Source report](submission.sources.jsonl)
+
+### Semantic audit
+
+Use a verifier model distinct from the writer and judge. The default build uses the deterministic verifier. The separate model is opt-in because inference competes with the tick budget. Configured audits fall back to the deterministic message when evidence is missing, the response is invalid, or the model times out. [Verifier settings](.env.example)
+
+```bash
+llama-server -m /path/to/qwen3-1.7b.gguf --alias qwen3-verifier --host 127.0.0.1 --port 18941 --ctx-size 8192 --parallel 2 --reasoning off
+# In the bot terminal, before starting the service
+export VERA_VERIFIER_BASE_URL=http://127.0.0.1:18941/v1 VERA_VERIFIER_MODEL=qwen3-verifier
+# In the benchmark terminal, using the development data produced by the commands in DESIGN_NOTES.md
+python tools/benchmark_semantic.py WORK/round4/dev.json WORK/round4/dev-shipping.jsonl WORK/semantic-trace.jsonl
+```
 
 ## Deploy
 
-One instance, one worker, always on (state is in memory; do not scale out, do not use serverless).
-
 ```bash
-docker build -t vera-bot . && docker run -p 8080:8080 --env-file .env vera-bot
+docker build -t vera-bot .
+docker run --rm --env-file .env -p 8080:8080 vera-bot
 ```
 
-`render.yaml` (Render Starter) and `fly.toml` (Fly.io, 1 machine, auto-stop off) are ready; set the secrets in the platform's dashboard. After deploying, run `tools/smoke.py <public-url>` and the judge's `/v1/healthz` should show all zeros until the judge pushes context.
+- **Render.** Create a Blueprint from [render.yaml](render.yaml) and enter the writer keys and team metadata in the dashboard. The blueprint uses one always-on instance and manual deploys. [Render Blueprint reference](https://render.com/docs/blueprint-spec)
+- **Fly.io.** Run `fly launch --no-deploy --copy-config --ha=false` and choose a unique app name. Put only the deployment secrets and team metadata in an ignored `.env.fly`. Run `fly secrets import < .env.fly` and `fly deploy --ha=false`. Keep one Machine. [Fly app availability](https://fly.io/docs/apps/app-availability/) · [Fly secrets import](https://fly.io/docs/flyctl/secrets-import/)
 
-## Design trade-offs you should know
-
-* **Customer consent ("light mode").** 186 of 200 customers consented only to `promotional_offers`. For those we still send a recall/lapsed *reminder*, but short, non-clinical, with an opt-out line, because we treat reminders as transactional. A stricter reading would send nothing; customers with no consent at all get nothing.
-* **Restraint over volume.** At most one merchant-facing message per merchant per tick, 30 judge-minutes between nudges, nothing after 3 unanswered, nothing after expiry, nothing when the data shows the trigger is wrong (e.g. a "dip" alert on a merchant whose numbers rose; the message says so).
-* **Placeholder triggers** (`{"placeholder": true}`) get only facts from the record, never an invented event, so those messages are less specific by design.
-
-## Not verified (honest list)
-
-* **No real Gemini or Groq call has been made** (no key in the build environment). The provider layer is tested against `httpx.MockTransport` (request shape, temperature drop, 429 wait, daily quota, backup, cache, pacing), not against the live APIs. All 30 lines in `submission.jsonl` are the deterministic fallback text; `tools/build_submission.py --strict` fails loudly until that is no longer true.
-* **No judge score exists.** The only independent numbers are from fresh grader subagents that saw just the 4 contexts + message + rubric (DESIGN_NOTES.md, Phase 9). That grader is stricter than the case-study authors (calibration gap +13.4/50), so its numbers are a lower bound, not a prediction.
-* **Latency with a real LLM** is unmeasured; `tools/llm_check.py` / `build_submission.py` print p50/p95 once a key exists. The 8 s tick deadline and fallback are tested with a deliberately slow fake.
-* **Public deployment** is prepared and the Docker image is verified locally, but is not live until the owner deploys it (a Render dashboard step) and the public-URL contract test (`tools/smoke.py <url>`) has been run.
-
-Details, decisions and likely interview questions: `DESIGN_NOTES.md`.
+Keep fixture replay off on the public service. Freeze deploys and scaling during judging, because a process restart loses in-memory evaluation state. Run `python tools/smoke.py https://YOUR-PUBLIC-HOST` before judging, since smoke invokes teardown. The public deployment and judging portal remain unverified.

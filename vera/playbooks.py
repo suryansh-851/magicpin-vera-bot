@@ -5,12 +5,12 @@ which never claims an event and leads with the strongest verifiable merchant num
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Callable
 
 from . import kinds_customer as kc
 from . import kinds_merchant as km
+from .context import Plan
 
 
 @dataclass(frozen=True)
@@ -56,15 +56,11 @@ _ROWS = [
 PLAYBOOKS = {p.kind: p for p in _ROWS}
 
 GENERIC = Playbook("generic", "merchant", km.plan_generic, 2, "unknown kind: strongest verifiable merchant fact")
+UNKNOWN_CUSTOMER = Playbook("unknown", "customer", lambda ctx: Plan(no_message="unrecognized customer trigger"), 1)
 
 
 def get(kind: str, has_customer: bool = False) -> Playbook:
     pb = PLAYBOOKS.get(kind)
     if pb:
         return pb
-    if has_customer:
-        # An unseen customer-facing kind: a gentle check-in, never an invented event.
-        safe = re.sub(r"[^a-z_]", "", kind.lower())
-        why = f"Unseen customer trigger kind '{safe}': sent a light check-in that asserts only the last visit date."
-        return Playbook(kind, "customer", lambda ctx: kc.plan_checkin(ctx, why), 2, "unseen customer kind: gentle check-in")
-    return GENERIC
+    return UNKNOWN_CUSTOMER if has_customer else GENERIC

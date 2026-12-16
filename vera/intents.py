@@ -192,6 +192,13 @@ QTOPIC = {
     "how": [r"\b(how (does|do|will|would|can) (it|this|that|you)|how long|how much time|kitna time|kaise kaam|what happens|what will you|process)\b"],
     "cost": [r"\b(how much (does|will|is|would)|kitna (lagega|padega|charge)|free|paid|charges for you|your fee)\b"],
 }
+NEGOTIATE = re.compile(r"\b(cheaper|lower (?:the )?(?:price|cost|rate)|better (?:price|rate|deal)|different price|price down|kam (?:karo|kar|kar sakte)|"
+                       r"discount (?:instead|possible)|(?:yes|haan|sure|okay|ok)\s*[,—-]?\s*only if|only if you|(?:can|could|would) (?:we|you) do it for)\b", re.I)
+OBJECT = re.compile(r"\b(too (?:expensive|pricey|much work)|over (?:my|our) budget|already (?:have|did|tried|run)|"
+                    r"won't (?:work|help)|didn't work|not sure (?:it|this)|what if (?:it|this)|bahut (?:mehenga|mahinga)|"
+                    r"budget se bahar|pehle (?:kar|try))\b", re.I)
+NEGATED_ACTION = re.compile(r"\b(?:don't|do not|never)\s+(?:confirm|publish|post|send (?:that|the draft)|"
+                            r"go ahead|renew)|\b(?:confirm|publish|post|renew)\s+mat\b", re.I)
 
 
 def detect_lang(text: str) -> str:
@@ -250,12 +257,18 @@ def classify(text: str, *, n_slots: int = 0, last_cta: str = "", awaiting_confir
 
     # 1. an explicit stop request beats everything (hostile or not)
     m = _any(STOP, t)
-    if m:
+    if m and not (NEGATED_ACTION.search(t) and re.search(r"\b(?:that|the draft)\b", m.group(0) + t)):
         return Intent("stop", lang, {"hostile": bool(_any(HOSTILE, t)), "match": m.group(0)})
     # 2. abuse without a stop request
     m = _any(HOSTILE, t)
     if m:
         return Intent("hostile", lang, {"match": m.group(0)})
+    if NEGATED_ACTION.search(t):
+        return Intent("decline", lang)
+    if NEGOTIATE.search(t):
+        return Intent("negotiation", lang)
+    if OBJECT.search(t):
+        return Intent("objection", lang)
     # 3. WhatsApp-Business canned replies
     m = _any(AUTO, t)
     if m and len(t) >= 24 and not re.match(r"^(yes|haan|ok|okay)\b", t):
@@ -274,7 +287,8 @@ def classify(text: str, *, n_slots: int = 0, last_cta: str = "", awaiting_confir
 
     strong = _any([p for p in COMMIT_STRONG if "confirm" not in p], t)
     deferral = _any(DEFERRAL, t)
-    confirm_word = bool(re.search(r"\bconfirm(ed)?\b", t))
+    confirm_word = bool(re.fullmatch(r"(?:yes[,]?\s+|haan[,]?\s+|please\s+)?confirm(?:ed)?[.! ]*", t)
+                        or (awaiting_confirm and re.fullmatch(r"confirm (?:it|this|the draft)[.! ]*", t)))
     yes = _any(YES, t)
     later = _any(LATER, t)
     # 5. "later / busy" unless the merchant also says do-it-now

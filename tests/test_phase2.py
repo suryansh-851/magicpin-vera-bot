@@ -1,4 +1,5 @@
 """Phase 2: store + decision engine + fallback composer (no LLM anywhere)."""
+import json
 import re
 
 import pytest
@@ -25,21 +26,25 @@ def test_store_versioning_and_atomic_replace():
 
 
 # -- the 30 canonical pairs --------------------------------------------------
-def test_all_30_pairs_compose_valid_without_llm(data):
+def test_all_30_pairs_compose_or_record_a_policy_suppression_without_llm(data):
     assert len(data["pairs"]) == 30
     bodies = set()
+    suppressed = 0
     for p in data["pairs"]:
         t, m = data["triggers"][p["trigger_id"]], data["merchants"][p["merchant_id"]]
         c = data["customers"].get(p["customer_id"]) if p.get("customer_id") else None
         d = compose_full(data["cats"][m["category_slug"]], m, t, c)
-        assert d.sendable, (p["test_id"], d.skip_reason)
         assert d.validation == [], (p["test_id"], d.validation, d.body)
         assert d.send_as in SEND_AS and d.cta in CTAS
         assert d.send_as == ("merchant_on_behalf" if c else "vera")
         assert d.rationale and d.suppression_key
+        if not d.sendable:
+            assert c and d.cta == "none" and ("consent" in d.skip_reason or "category" in d.skip_reason or "record is active" in d.skip_reason)
+            suppressed += 1
+            continue
         assert "http" not in d.body.lower() and "www." not in d.body.lower()
         bodies.add(re.sub(r"\W+", " ", d.body.lower()))
-    assert len(bodies) == 30  # no two identical messages
+    assert suppressed == 2 and len(bodies) == 30 - suppressed
 
 
 def test_compose_returns_exactly_the_contract_keys(make):
@@ -110,25 +115,30 @@ def test_customer_trigger_without_customer_record_is_safe(make):
     assert out["body"] == "" and out["skip_reason"]
 
 
-def test_promo_only_consent_gives_light_message_with_optout(data):
+def test_promo_only_scope_covers_appointments_only_with_an_explicit_reminder_opt_in(data):
     p = next(p for p in data["pairs"] if p["test_id"] == "T03")
     t, m, c = data["triggers"][p["trigger_id"]], data["merchants"][p["merchant_id"]], data["customers"][p["customer_id"]]
     d = compose_full(data["cats"][m["category_slug"]], m, t, c)
-    assert d.consent == "light" and "STOP" in d.body
+    assert c["preferences"]["reminder_opt_in"] is True and d.consent == "full" and "tomorrow" in d.body
+    c = json.loads(json.dumps(c))
+    c["preferences"]["reminder_opt_in"] = False
+    d = compose_full(data["cats"][m["category_slug"]], m, t, c)
+    assert d.consent == "none" and d.body == ""
+    c["preferences"].pop("reminder_opt_in")
+    d = compose_full(data["cats"][m["category_slug"]], m, t, c)
+    assert d.consent == "none" and d.body == "" and "consent scope" in d.skip_reason
 
 
-def test_kind_category_mismatch_adapts_safely(data):
-    # T08: chronic_refill_due on a dentist -> light check-in, no medicine, no clinical words
+def test_unrelated_customer_kind_is_suppressed(data):
     p = next(p for p in data["pairs"] if p["test_id"] == "T08")
     t, m, c = data["triggers"][p["trigger_id"]], data["merchants"][p["merchant_id"]], data["customers"][p["customer_id"]]
     d = compose_full(data["cats"][m["category_slug"]], m, t, c)
-    assert d.plan.adapted
-    assert not re.search(r"refill|medicine|tablet|molecule|dose", d.body, re.I)
-    # T29: recall_due on a gym -> no recall language
+    assert not d.sendable and "unrelated" in d.skip_reason
+    # T29: a gym member recall is a plausible win-back, so it sends without any clinical recall wording
     p = next(p for p in data["pairs"] if p["test_id"] == "T29")
     t, m, c = data["triggers"][p["trigger_id"]], data["merchants"][p["merchant_id"]], data["customers"][p["customer_id"]]
     d = compose_full(data["cats"][m["category_slug"]], m, t, c)
-    assert d.plan.adapted and not re.search(r"\brecall\b|overdue|due for", d.body, re.I)
+    assert d.sendable and "check-up" not in d.body.lower()
 
 
 def test_parent_and_via_son_addressing(data):

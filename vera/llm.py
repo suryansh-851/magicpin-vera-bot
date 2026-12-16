@@ -19,15 +19,10 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+import httpx
+
 from .config import Config
 from .llmcache import DiskCache, key_of
-
-try:  # only needed for the Anthropic provider
-    import anthropic
-except Exception:  # pragma: no cover
-    anthropic = None  # type: ignore
-
-import httpx
 
 
 @dataclass
@@ -158,10 +153,19 @@ class LLM:
         if cfg.backup_provider and cfg.backup_api_key and cfg.backup_model:
             self.endpoints.append(Endpoint(cfg.backup_provider, cfg.backup_model, cfg.backup_api_key,
                                            cfg.backup_base_url, cfg.backup_rpm, cfg))
+        self._anthropic = None
+        if cfg.llm_enabled and any(ep.provider == "anthropic" for ep in self.endpoints):
+            try:
+                import anthropic
+            except Exception:  # The SDK is optional for the other providers.
+                pass
+            else:
+                self._anthropic = anthropic
         needs_sdk = bool(self.endpoints) and self.endpoints[0].provider == "anthropic"
-        self.enabled = bool(cfg.llm_enabled and (not needs_sdk or anthropic is not None or client or async_client))
+        self.enabled = bool(cfg.llm_enabled and (not needs_sdk or self._anthropic is not None or client or async_client))
         self.disk = DiskCache(cfg.llm_cache_path) if cfg.llm_cache_path else None
         self.calls = 0
+        self.http_requests: dict = {}
         self.errors = 0
         self.rate_limit_hits = 0
         self.log: list = []
@@ -196,7 +200,12 @@ class LLM:
             s["latency_ms_p50"] = lat[len(lat) // 2] if lat else None
             s["latency_ms_p95"] = lat[min(len(lat) - 1, int(0.95 * len(lat)))] if lat else None
             s["waited_s"] = round(s["waited_s"], 1)
-        return {"providers": out, "rate_limit_hits": self.rate_limit_hits}
+        return {"providers": out, "rate_limit_hits": self.rate_limit_hits,
+                "openai_http_requests": dict(self.http_requests)}
+
+    def _count_http_request(self, ep: Endpoint) -> None:
+        key = f"{ep.provider}:{ep.model}"
+        self.http_requests[key] = self.http_requests.get(key, 0) + 1
 
     # -- plumbing -----------------------------------------------------------
     def _sem(self) -> asyncio.Semaphore:
@@ -217,6 +226,16 @@ class LLM:
         if c is None:
             c = self._hx_async[id(loop)] = httpx.AsyncClient()
         return c
+
+    async def aclose(self) -> None:
+        loop_key = id(asyncio.get_running_loop())
+        client = self._hx_async.pop(loop_key, None)
+        if client is not None:
+            await client.aclose()
+        self._sems.pop(loop_key, None)
+        if close := getattr(self._aclient, "close", None):
+            await close()
+            self._aclient = None
 
     # -- OpenAI-compatible (Gemini, Groq) -------------------------------------------
     @staticmethod
@@ -240,7 +259,7 @@ class LLM:
         return body
 
     def _oa_interpret(self, ep: Endpoint, resp) -> tuple:
-        """-> ('ok', data, usage) | ('drop', option) | ('wait', seconds, daily) | ('error', code)"""
+        """-> ('ok', data, usage) | ('drop', option) | ('wait', seconds, daily) | ('transient', code) | ('error', code)"""
         st = resp.status_code
         text = ""
         try:
@@ -280,6 +299,8 @@ class LLM:
         if st == 429:
             self.rate_limit_hits += 1
             return ("wait", parse_retry_seconds(resp.headers, text), bool(_DAILY.search(low)))
+        if st in (500, 502, 503, 504):
+            return ("transient", f"http_{st}")           # overloaded / blip: one short retry on the same provider, then the backup
         return ("error", f"http_{st}")
 
     @staticmethod
@@ -293,7 +314,7 @@ class LLM:
 
     async def _oa_async(self, ep: Endpoint, system: str, user: str, deadline: float) -> LLMResult:
         loop = asyncio.get_running_loop()
-        waited, last = 0.0, "error"
+        waited, last, blips = 0.0, "error", 0
         for _ in range(5):
             left = deadline - loop.time()
             if left < 0.8:
@@ -308,6 +329,7 @@ class LLM:
                 waited += w
             left = deadline - loop.time()
             try:
+                self._count_http_request(ep)
                 resp = await self._ahx().post(self._oa_url(ep), headers=self._oa_headers(ep),
                                               json=self._oa_payload(ep, system, user), timeout=max(1.0, left))
             except httpx.TimeoutException:
@@ -319,6 +341,13 @@ class LLM:
                 return LLMResult(data=res[1], usage=res[2], waited_s=waited)
             if res[0] == "drop":
                 self._drop(ep, res[1])
+                continue
+            if res[0] == "transient":
+                blips += 1
+                if blips > 1 or deadline - loop.time() < 4.0:
+                    return LLMResult(error=res[1], waited_s=waited)
+                await asyncio.sleep(2.0)
+                waited += 2.0
                 continue
             if res[0] == "wait":
                 secs, daily = res[1], res[2]
@@ -337,7 +366,7 @@ class LLM:
         return LLMResult(error=last, waited_s=waited)
 
     def _oa_sync(self, ep: Endpoint, system: str, user: str, deadline: float) -> LLMResult:
-        waited, last = 0.0, "error"
+        waited, last, blips = 0.0, "error", 0
         for _ in range(5):
             left = deadline - time.monotonic()
             if left < 0.8:
@@ -352,6 +381,7 @@ class LLM:
                 waited += w
             left = deadline - time.monotonic()
             try:
+                self._count_http_request(ep)
                 resp = self._hx().post(self._oa_url(ep), headers=self._oa_headers(ep),
                                        json=self._oa_payload(ep, system, user), timeout=max(1.0, left))
             except httpx.TimeoutException:
@@ -363,6 +393,13 @@ class LLM:
                 return LLMResult(data=res[1], usage=res[2], waited_s=waited)
             if res[0] == "drop":
                 self._drop(ep, res[1])
+                continue
+            if res[0] == "transient":
+                blips += 1
+                if blips > 1 or deadline - time.monotonic() < 4.0:
+                    return LLMResult(error=res[1], waited_s=waited)
+                time.sleep(2.0)
+                waited += 2.0
                 continue
             if res[0] == "wait":
                 secs, daily = res[1], res[2]
@@ -383,14 +420,14 @@ class LLM:
     # -- Anthropic (official SDK) ------------------------------------------------------
     def _a_sync_client(self):
         if self._client is None:
-            self._client = anthropic.Anthropic(api_key=self.cfg.llm_api_key, timeout=self.cfg.llm_timeout_s,
-                                               max_retries=self.cfg.llm_max_retries)
+            self._client = self._anthropic.Anthropic(api_key=self.cfg.llm_api_key, timeout=self.cfg.llm_timeout_s,
+                                                    max_retries=self.cfg.llm_max_retries)
         return self._client
 
     def _a_async_client(self):
         if self._aclient is None:
-            self._aclient = anthropic.AsyncAnthropic(api_key=self.cfg.llm_api_key, timeout=self.cfg.llm_timeout_s,
-                                                     max_retries=self.cfg.llm_max_retries)
+            self._aclient = self._anthropic.AsyncAnthropic(api_key=self.cfg.llm_api_key, timeout=self.cfg.llm_timeout_s,
+                                                          max_retries=self.cfg.llm_max_retries)
         return self._aclient
 
     def _a_kwargs(self, ep: Endpoint, system: str, user: str, fields: tuple) -> dict:
@@ -424,29 +461,30 @@ class LLM:
         return LLMResult(data=data, usage=usage)
 
     def _a_classify(self, ep: Endpoint, e: Exception) -> tuple:
-        if anthropic is None:
+        sdk = self._anthropic
+        if sdk is None:
             return "error", None
-        if isinstance(e, anthropic.BadRequestError):
+        if isinstance(e, sdk.BadRequestError):
             msg = str(getattr(e, "message", "") or e).lower()
             if ep.use_format and ("output_config" in msg or "format" in msg or "json_schema" in msg):
                 return "bad_request_format", "format"
             if ep.use_effort and "effort" in msg:
                 return "bad_request_effort", "effort"
             return "bad_request", None
-        if isinstance(e, anthropic.AuthenticationError):
+        if isinstance(e, sdk.AuthenticationError):
             return "auth", None
-        if isinstance(e, anthropic.PermissionDeniedError):
+        if isinstance(e, sdk.PermissionDeniedError):
             return "permission", None
-        if isinstance(e, anthropic.NotFoundError):
+        if isinstance(e, sdk.NotFoundError):
             return "model_not_found", None
-        if isinstance(e, anthropic.RateLimitError):
+        if isinstance(e, sdk.RateLimitError):
             self.rate_limit_hits += 1
             return "rate_limited", None
-        if isinstance(e, anthropic.APITimeoutError):
+        if isinstance(e, sdk.APITimeoutError):
             return "timeout", None
-        if isinstance(e, anthropic.APIConnectionError):
+        if isinstance(e, sdk.APIConnectionError):
             return "connection", None
-        if isinstance(e, anthropic.APIStatusError):
+        if isinstance(e, sdk.APIStatusError):
             return f"http_{getattr(e, 'status_code', 'x')}", None
         return "error", None
 
@@ -504,23 +542,30 @@ class LLM:
         if hit:
             self._record(hit)
             return hit
-        async with self._sem():
-            loop = asyncio.get_running_loop()
-            t0 = loop.time()
-            deadline = t0 + (timeout or self.cfg.llm_timeout_s)
-            r = LLMResult(error="error")
-            for ep in self.endpoints:
-                if ep.provider == "anthropic":
-                    r = await self._a_async(ep, system, user, fields, deadline - loop.time())
-                else:
-                    r = await self._oa_async(ep, system, user, deadline)
-                r = self._finish(r, ep, t0, ck, loop.time())
-                if r.ok:
-                    break
-                self._record(r)
-            if r.ok:
-                self._record(r)
-            return r
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        deadline = t0 + (self.cfg.llm_timeout_s if timeout is None else timeout)
+        try:
+            async with asyncio.timeout_at(deadline), self._sem():
+                for i, ep in enumerate(self.endpoints):
+                    start = loop.time()
+                    # Give a configured backup a chance inside short live request budgets.
+                    cutoff = deadline if i == len(self.endpoints) - 1 else deadline - min(2.0, (deadline - start) / 3)
+                    try:
+                        async with asyncio.timeout_at(cutoff):
+                            if ep.provider == "anthropic":
+                                r = await self._a_async(ep, system, user, fields, cutoff - start)
+                            else:
+                                r = await self._oa_async(ep, system, user, cutoff)
+                    except TimeoutError:
+                        r = LLMResult(error="timeout")
+                    r = self._finish(r, ep, start, ck, loop.time())
+                    self._record(r)
+                    if r.ok:
+                        return r
+                return r
+        except TimeoutError:
+            return LLMResult(error="deadline", latency_ms=int((loop.time() - t0) * 1000))
 
     def complete(self, system: str, user: str, fields: tuple = ("body",), timeout: Optional[float] = None,
                  extra_key: str = "") -> LLMResult:
@@ -534,6 +579,8 @@ class LLM:
         deadline = t0 + (timeout or self.cfg.llm_timeout_s)
         r = LLMResult(error="error")
         for ep in self.endpoints:
+            if time.monotonic() >= deadline:
+                break
             if ep.provider == "anthropic":
                 r = self._a_sync(ep, system, user, fields, deadline - time.monotonic())
             else:

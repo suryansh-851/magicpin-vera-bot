@@ -38,15 +38,16 @@ def main() -> None:
     ap.add_argument("--out", default=os.path.join(ROOT, "submission.jsonl"))
     ap.add_argument("--only", nargs="*", default=[], help="test ids to build (default: all)")
     ap.add_argument("--budget", type=float, default=300.0, help="seconds one message may take, 429 waits included")
-    ap.add_argument("--strict", action="store_true", help="exit 1 when any line is not written by the LLM")
+    ap.add_argument("--strict", action="store_true", help="require an LLM for every sendable pair")
+    ap.add_argument("--no-llm", action="store_true", help="generate validated deterministic output")
     a = ap.parse_args()
 
     eng = get_engine()
     cfg = eng.cfg
     eps = [f"{e.provider}:{e.model}" for e in eng.llm.endpoints]
     print("endpoints:", eps or "<none>", "| candidates:", cfg.llm_candidates, "| cache:", cfg.llm_cache_path)
-    if not eng.llm.enabled:
-        print("LLM is OFF (no GEMINI_API_KEY / GROQ_API_KEY / LLM_API_KEY). Every line below would be a template.")
+    if not eng.llm.enabled or a.no_llm:
+        print("Generating validated deterministic messages.")
         if a.strict:
             sys.exit(2)
 
@@ -59,16 +60,15 @@ def main() -> None:
         t = world["triggers"][p["trigger_id"]]
         m = world["merchants"][p["merchant_id"]]
         c = world["customers"].get(p["customer_id"]) if p.get("customer_id") else None
-        d = compose_full(world["cats"][m["category_slug"]], m, t, c, use_llm=True, budget_s=a.budget)
-        print(f"{p['test_id']:>4} {t['kind']:<28} {d.source:<8} {d.provider}:{d.model}"
-              + (f"  [{d.source_reason}]" if d.source != "llm" else "")
+        d = compose_full(world["cats"][m["category_slug"]], m, t, c, use_llm=not a.no_llm, budget_s=a.budget)
+        source = d.source if d.sendable else "suppressed"
+        reason = d.source_reason if d.sendable else d.skip_reason or d.source_reason
+        print(f"{p['test_id']:>4} {t['kind']:<28} {source:<10} {d.provider}:{d.model}"
+              + (f"  [{reason}]" if source != "llm" else "")
               + (f"  cand={d.candidates}" if d.candidates else ""), flush=True)
-        if not d.body:
-            side.append({"test_id": p["test_id"], "source": "none", "reason": d.skip_reason or d.source_reason})
-            continue
         lines.append({"test_id": p["test_id"], "body": d.body, "cta": d.cta, "send_as": d.send_as,
                       "suppression_key": d.suppression_key, "rationale": d.rationale})
-        side.append({"test_id": p["test_id"], "source": d.source, "reason": d.source_reason, "provider": d.provider,
+        side.append({"test_id": p["test_id"], "source": source, "reason": reason, "provider": d.provider,
                      "model": d.model, "candidates": d.candidates, "validator_errors": d.validation})
 
     with open(a.out, "w", encoding="utf-8") as f:
@@ -80,9 +80,10 @@ def main() -> None:
             f.write(json.dumps(s, ensure_ascii=False) + "\n")
 
     n_llm = sum(1 for s in side if s["source"] == "llm")
-    n_fb = [s for s in side if s["source"] != "llm"]
+    n_fb = [s for s in side if s["source"] in ("fallback", "cache")]
+    n_suppressed = sum(1 for s in side if s["source"] == "suppressed")
     print(f"\nwrote {len(lines)} lines to {a.out} (sources: {side_path}) in {time.time() - t0:.0f}s")
-    print(f"written by LLM: {n_llm} | template fallback: {len(n_fb)}")
+    print(f"written by LLM: {n_llm} | deterministic fallback: {len(n_fb)} | suppressed: {n_suppressed}")
     for s in n_fb:
         print(f"  fallback {s['test_id']}: {s.get('reason')}")
     print("llm summary:", json.dumps(eng.llm.summary(), ensure_ascii=False))

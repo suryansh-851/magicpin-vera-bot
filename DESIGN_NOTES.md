@@ -302,3 +302,169 @@ Public host pe deploy **nahi kiya**: ye owner ke account + paise ka kaam hai, au
 - `README.md` (1 page: pipeline, run, verify, deploy, **light-consent tradeoff**, **not-verified list**), `Dockerfile`, `.dockerignore`, `fly.toml`, `render.yaml`, `.env.example`, `.gitignore` (`.env` ignored), `submission.jsonl` (30 lines), `tests/` (316), `tools/` (smoke, load_test, run_pairs, llm_check, build_submission, grading, make_holdout), `bot.py` (`compose`), `conversation_handlers.py` (`respond`), `DESIGN_NOTES.md`.
 - `bot.compose` aur `conversation_handlers.respond` import ho jaate hain (check kiya).
 - **Abhi bhi owner se chahiye:** (1) Anthropic key + `LLM_MODEL` `.env` mein, phir `python tools/llm_check.py` — tab tak koi LLM wording / latency / judge score verified nahi; (2) `TEAM_NAME`, `TEAM_MEMBERS`, `CONTACT_EMAIL`; (3) hosting approval + budget.
+
+## Dec 2026 audit
+
+This section records the reliability audit. See the message quality pass below for the current submission results. Phases 1–8 above describe earlier versions.
+
+### Decision, writing and API behavior
+
+- The ranker weighs event evidence, urgency, freshness, relevance to the merchant, the action offered and continuity. A known unanswered request can outrank an empty milestone. Each merchant gets at most one merchant-facing and one customer-facing opening per tick, with a global cap of 20.
+- The latest merchant snapshot takes precedence when the trigger reports a different figure for the same metric and window. Category and customer scope, offer dates, ISO slots and recorded consent determine eligibility. An empty or mismatched customer trigger is suppressed when its intended outreach is ungrounded.
+- Both paths validate the result, including the fallback already constructed by the planner. The selector compares the hook, specificity, voice, merchant details, trigger alignment and CTA. Wording that changes a protected comparison, slot, draft price or response choice is rejected. Continuous metrics and timings still need semantic checks when a new kind introduces a new comparison.
+- Context replacement is atomic. A duplicate or lower version is a no-op with a 409 response, matching API example 1.5. Dispatch rechecks state immediately before recording an action. Context changes during a provider call cause a new plan or suppression. Teardown cancels background work and invalidates the dispatch and cache generation.
+- Replies bind to the stored owner and role. A numbered retry for the same message returns the prior response when the underlying context still matches. A different payload for an already handled turn is closed. Fresh inbound reopens the free-form session window. A delayed inbound older than 24 hours is suppressed against the judge clock, with STOP still recorded. An expired offer or changed slot can invalidate a pending draft or choice.
+- The first merchant auto-reply receives one short owner-facing prompt, the second waits 24 hours, and the third ends. This follows the extended replay in example 4.1 where the first response differs from example 2.5. Merchants can explicitly resume after STOP. Customer STOP stays in effect for the evaluation. Customer outreach requires a scope that covers the relevant reminder or follow-up. Promotional scope alone leaves the appointment, recall and win-back playbooks ineligible.
+- Provider time budgets include concurrency queues, pacing and retries. Tick work stops within its internal budget and uses already validated wording for eligible actions. The live server keeps context and message caches in memory, and offline production of the submission can use an ignored disk cache. Only synthetic challenge data should be sent through the challenge endpoints.
+
+### Before and after
+
+| Check | Baseline | Updated |
+|---|---:|---:|
+| Pytest | 318 passed | 342 passed |
+| Same independent holdout on each implementation | 3/24 passed | 24/24 passed |
+| Manual rubric on the matched 24 sendable pairs | 40.58/50 | 41.54/50 |
+| Canonical artifact coverage | 30 bodies | 24 bodies and 6 suppressions |
+| Local fallback tick p95 at 10 req/s | 48 ms | 55 ms |
+| Local fallback tick maximum | 57 ms | 99 ms |
+
+Each load run sent 300 requests over 30 seconds with 240 ticks and 20 candidate triggers per tick. Both runs had zero 5xx and well-formed actions. A separate holdout verifies exactly 20 outgoing actions when 23 distinct merchants qualify. Final load traffic returned 310 actions with 159 quiet ticks. The baseline returned 951 with 81 quiet ticks. This benchmark advances historical event time rapidly and the updated default honors expiry and scoped consent, so the send counts measure different eligibility policies.
+
+Final Docker smoke passed with 48 proactive actions, a healthy non-root container and empty startup and teardown counts. The build context excludes local fixtures and credentials. The container stopped in 0.95 seconds. The localhost fallback smoke and the offline sweep also passed. The offline sweep found zero validation failures and six policy suppressions.
+
+Live probes answered with Gemini `gemini-3.5-flash-lite` and Groq `openai/gpt-oss-120b`. Three separate live-configuration ticks took 1.505 s, 0.004 s and 0.004 s. Groq wrote one response after Gemini throttled. The validated deterministic path supplied the other two. This sample checks failover and end-to-end deadlines. The submission run used two candidate angles and recorded 21 Gemini selections, three deterministic selections and six suppressions.
+
+The retried provider check passed for both models, with 524 ms for the Gemini probe and 487 ms for Groq. All three composition samples validated, with Gemini selected for each. Successful Gemini composition calls in this check had 6.25 s p95 including provider pacing. The official `all` replay passed warmup, auto-reply, explicit commitment and hostility on retry.
+
+The organizer's simulator ran as supplied, with its SHA-256 unchanged. The full scenario consumes the 10 scored openings emitted from its seed dataset. These runs used the deterministic bot and Gemini as judge to isolate the decision pipeline. The full scenario can substitute heuristic scores after provider errors or invalid judge responses. It suppresses per-message reasons, so the comparison excludes both logged failures and rows with the simulator's heuristic score pattern. That leaves 7/10 baseline openings and 5/10 final openings, averaging 42.29/50 and 40.60/50. Only three openings have retained scores in both repeat runs. They averaged 43.00/50 and 41.00/50. This sample is too small to establish a full-simulation gain.
+
+### Canonical rubric review
+
+The manual baseline was recorded before editing and averaged 39.10/50 across 30 nonempty messages. The updated average uses the same 24 sendable pair IDs as the comparable baseline. The scores below use the five dimensions from section 8 of the challenge brief. They are a review of the saved messages with their four local contexts.
+
+| Dimension | Before | After |
+|---|---:|---:|
+| Specificity | 8.50 | 8.79 |
+| Category fit | 8.17 | 8.29 |
+| Merchant fit | 8.50 | 8.58 |
+| Trigger relevance | 8.04 | 8.25 |
+| Engagement | 7.38 | 7.62 |
+
+T11 puts the return for answering up front. T12 fulfills an unanswered request with a draft. T16 retains only the supported timing. T20 preserves the original uplift comparison. T21 uses the merchant's delivery mix for a Sunday match. T24 removes the extra view-count comparison so the calls decline drives the decision. T18 and T23 still have limited urgency and relevance from their sparse or distant triggers.
+
+| Pair | Baseline /50 | Updated /50 or suppression |
+|---|---:|---|
+| T01 | 46 | 46 |
+| T02 | 43 | 44 |
+| T03 | 29 | Suppressed |
+| T04 | 31 | Suppressed |
+| T05 | 39 | 40 |
+| T06 | 41 | 41 |
+| T07 | 44 | 44 |
+| T08 | 34 | Suppressed |
+| T09 | 44 | 45 |
+| T10 | 37 | 37 |
+| T11 | 38 | 40 |
+| T12 | 41 | 44 |
+| T13 | 41 | 41 |
+| T14 | 34 | Suppressed |
+| T15 | 35 | Suppressed |
+| T16 | 34 | 38 |
+| T17 | 37 | 37 |
+| T18 | 38 | 38 |
+| T19 | 32 | 37 |
+| T20 | 38 | 42 |
+| T21 | 40 | 43 |
+| T22 | 43 | 43 |
+| T23 | 37 | 37 |
+| T24 | 43 | 43 |
+| T25 | 43 | 42 |
+| T26 | 43 | 43 |
+| T27 | 40 | 40 |
+| T28 | 48 | 48 |
+| T29 | 36 | Suppressed |
+| T30 | 44 | 44 |
+
+### Deployment and scoring limits
+
+The JSONL file keeps the 30 canonical IDs. Six have empty bodies and explicit suppression rationales. Four have only promotional consent for unrelated outreach. Two have a trigger that does not fit the business category. The offline rubric has no documented suppression convention, so the submission portal could count those rows as missing. The live API contract supports withholding sends.
+
+Identical inputs, context versions and clock state produce the same rules-based decision. Provider wording can vary between uncached calls even at temperature zero. A single worker retains live state between requests. A worker restart loses live state, so deploy and smoke-test before the evaluation window. Public hosting, portal acceptance and hidden judging remain unverified.
+
+### Changed files
+
+| Files | Change |
+|---|---|
+| `server.py`, `vera/tick.py`, `vera/state.py`, `vera/store.py` | Bounded input and deadlines, canonical version handling, atomic dispatch, cache generation and teardown. |
+| `vera/decide.py`, `vera/context.py`, `vera/evidence.py`, `vera/levers.py`, `vera/playbooks.py`, `vera/kinds_merchant.py`, `vera/kinds_customer.py`, `vera/normalize.py` | Offer, consent and timing evidence, prioritized actions and safe handling of missing context. |
+| `vera/engine.py`, `vera/selector.py`, `vera/validator.py`, `vera/writer.py`, `vera/fallback.py`, `vera/__init__.py` | Shared validation, protected claims and draft text, candidate comparison and updated composer version. |
+| `vera/intents.py`, `vera/replies.py` | Sender ownership, retry receipts, opt-outs, slot refresh, objections, negotiation and in-thread action. |
+| `vera/config.py`, `vera/llm.py`, `tools/llm_check.py`, `tools/run_simulator.py` | Provider health, deadline and failover checks, and environment-based configuration of the organizer's simulator. |
+| `tools/run_pairs.py`, `tools/build_submission.py`, `submission.jsonl`, `submission.sources.jsonl` | Regenerated the canonical outputs and recorded source or suppression for every pair. |
+| `tests/test_phase2.py` through `tests/test_phase6.py`, `tests/test_holdout.py` | Updated fixtures for intentional consent and expiry changes, and added independent holdout regressions. |
+| `.env.example`, `.gitignore`, `.dockerignore`, `render.yaml`, `fly.toml`, `README.md`, `DESIGN_NOTES.md` | Single-instance deployment, ignored secrets and artifacts, reproduction commands and measured results. |
+
+## Message quality pass
+
+The deterministic composer now connects an opening fact to one specific next action. A contradicted dip uses the latest performance and a relevant search topic. A placeholder milestone can propose a round-number customer goal from the latest year-to-date total. A lapsed customer gets a single ask that uses their recorded preference. A potential catalog offer remains a proposal through the follow-up draft.
+
+The validator rejects new causal wording and checks common performance rewrites for changed metrics, direction, magnitude and timeframe. The planner retains the topic of a promised follow-up, so a merchant reply receives a relevant draft. Seven new holdout regressions cover these changes. The full suite passes 349 tests. The canonical sweep produced 24 validated messages and six policy suppressions. Off-canonical generation produced 17 validated messages and seven policy suppressions across 24 trigger cases.
+
+## Round 4 decision architecture
+
+`vera/analysis.py` resolves the applicable performance window, peer benchmarks, live offers, trigger facts, consent, conversation signals and timing. `vera/opportunities.py` proposes actions from those facts. It ranks verified events and relevant category levers with configurable weights for relevance, evidence, impact, actionability, timing and personalization. A clinical notice, a current delivery gap and a trial retention opportunity follow different decision rules. An evidenced opportunity carries its source fact IDs through the plan and follow-up.
+
+`vera/facts.py` distinguishes observations, calculations, hypotheses and proposals. `vera/grounding.py` checks material assertions and scoped consent independently of the writer. `vera/selector.py` scores validated copy using signals from the five rubric dimensions. The existing writer can polish the selected deterministic candidate within its current call budget. The copy-only shortening experiment changed no dev selections, so it runs only when explicitly requested for an ablation.
+
+The live path checks session holds, suppression keys and recent identical openings before sending. It rechecks the context and recipient at commit time and returns eligible openings within the 8-second tick budget. The UTC event clock drives expiry and outreach spacing. The sealed replay also exercised a revised category digest and contradicted performance snapshot at a higher context version.
+
+### What was measured
+
+- Ten published case studies received three fresh on-device grades each. The median for each dimension was taken per message. Their mean was 31.1 out of 50 against the published 48.6. The median range across repeated overall grades for identical messages was 1.10 out of 10. The packet contexts for the published examples are the case-study summaries.
+- The development corpus contains the 30 canonical pairs and 24 off-canonical fixtures. The initial final seed and the reserve seed each contain 28 cases, including 21 placeholders, 26 kinds available in the repository and two unfamiliar kinds. Each includes English, Hindi and Hinglish customer records. The final and reserve fixture files were generated and hashed before reading any of their cases. Their version replay checks use the HTTP contract through FastAPI's test client.
+- The blinded rubric comparison uses the same model and rubric on matched sendable cases. Suppressions contribute to coverage, and each distinct output receives three grades. Exact outputs for the same case share their grades across ablations. The original 6.84 score came from a different grading run. The new measurements use the on-device calibration as their reference.
+- The verifier challenge reused saved messages and injected a number, comparison, causal clause, deadline, promise, assumption or offer. A fixture-level reserve audit checks material claims directly against the four contexts. It counts unsupported claims divided by all material claims. The audit covers 20 sendable messages in each version. It found four unsupported claims out of 71 baseline claims and zero out of 67 shipping claims.
+- Keep the final fixture and reserve data in the ignored `WORK/round4` directory. The original final results measure the build frozen for that run. The reserve review identified further grounding corrections. Further rubric scoring measures the released copy with those corrections and uses the same reserve packets for identical outputs.
+- The 361-test suite, canonical pair sweep and localhost smoke check passed. The two shipping load runs handled 300 requests each at 10 requests per second with 20 candidates per tick. Tick p50 was 16–19 ms, p95 was 42–71 ms and the slowest response was 170 ms. Both runs had zero 5xx and zero provider calls. The baseline sample measured 47 ms p50 and 56 ms p95. Shipping sends fewer repeated offers on this traffic because the load script clones trigger contexts.
+
+On the matched dev comparisons, the frozen opportunity engine moved the canonical mean from 7.17 to 7.21 and the dev holdout mean from 6.66 to 6.60. The canonical bodies were identical, and four final shipping holdout bodies changed. The shipping fixes brought the dev holdout mean to 6.72. The frozen final holdout scored 6.85 before and 6.82 after across 22 matched messages. These differences are within the calibrated repeat variation. Equal weights, the shortening variants and the quality ranker produced the same selected dev bodies in the ablation. For three distinct shortening alternatives, the independent grader preferred the selected wording once and tied it twice. The verifier-only ablation preserved all dev copy and caught 287 of the controlled unsupported additions, up from 82 under the prior checks.
+
+The shipping copy scored 6.78 against 6.93 on 20 matched reserve messages. Its 0.15-point decline is within the calibration span. That reserve also served as the source audit for the final safety corrections, so the separate frozen final comparison is the holdout result for the opportunity engine. The controlled verifier tests and the manual audit established grounding gains. The independent model grades did not establish a copy-score gain. The report and per-dimension medians are in `WORK/round4/REPORT.md`.
+
+### Reproduce the local checks
+
+```bash
+export VERA_DISABLE_DOTENV=1
+python -m pytest -q
+python tools/run_pairs.py
+python tools/build_submission.py --no-llm
+python tools/reasoning_benchmark.py generate dev WORK/round4/dev.json
+python tools/reasoning_benchmark.py replay WORK/round4/dev.json WORK/round4/dev-shipping.jsonl
+python tools/verify_claims.py WORK/round4/dev.json WORK/round4/dev-shipping.jsonl WORK/round4/mutations-shipping.json
+python tools/reasoning_benchmark.py generate final WORK/round4/final.sealed.json --seed 93479
+python tools/reasoning_benchmark.py updates WORK/round4/final.sealed.json WORK/round4/final-updates.json
+```
+
+The pre-architecture code and its fallback JSONL are saved on the local `vera-round4-baseline` branch. Use an isolated directory for baseline replay and pass it with `--implementation`. The local benchmark folder also retains the case-study grades, development ablations, claim audit, load logs and source provenance.
+
+### Separate semantic check for writer output
+
+`vera/semantic_verifier.py` gives a local model the selected fact sheet and numbered message segments. Its response classifies each segment and links material claims to source fact IDs. A candidate with an unsupported claim, invalid evidence IDs, or a missing segment falls back to the deterministic body. The check also covers changed reply introductions. The model configuration uses a loopback endpoint with a separate model name. The engine reserves time inside the request budget, hashes the verifier configuration into the composition cache key, and rechecks evaluation state after the model returns.
+
+`tools/benchmark_semantic.py` measures specific detection of an injected claim, aggregate rejection, rejection of grounded controls and local inference latency. With Qwen3 1.7B, numbered claim segments identified 5 of 41 injected paraphrases and rejected 30 of 41 grounded controls. The combined gate blocked 36 of the 41 mutations, including malformed and unavailable audits. The semantic check is opt-in. The deterministic verifier and planner provide the default behavior.
+
+The organizer's simulator can use the local Ollama protocol adapter in `tools/serve_local_judge.py`. The adapter forwards the organizer's prompt and sampling temperature to the configured model, enforces the organizer's response format, and records which rows contain five model-generated grades. It leaves the simulator's scorer and heuristics in the organizer's file.
+
+One local simulator run with Qwen3 4B Instruct returned 10 genuine model grades per version on the same contexts. Both versions displayed 42/50. Raw per-message means were 44.7/50 for the baseline and 44.5/50 for Round 4. Warmup, auto-reply, intent and hostile scenarios passed. The live writer check exercised three fictional cases in the API and returned all three ticks within 4.92 seconds. The final regression suite passed 378 tests. The completion report in `WORK/completion/REPORT.md` links the raw logs and dimension breakdown.
+
+## Dec 2026 follow-up: consent mapping, real-LLM build, independent regrade
+
+- **Consent mapping.** A win-back is a promotional offer, so `promotional_offers` now covers `customer_lapsed_*`. A customer with an explicit `reminder_opt_in: true` is covered for plain reminders (`recall_due`, `appointment_tomorrow`, `chronic_refill_due`). `reminder_opt_in` false or missing with a promo-only scope is still suppressed. Opt-out and revoked consent are unchanged. A gym member recall is treated as a plausible win-back.
+- **Dateless appointment.** With no date or time in the payload, the reminder says only that the appointment is tomorrow (what the trigger kind states). It never invents a time.
+- **Effect on `submission.jsonl`.** Empty bodies went from 6 to 2. T08 (refill reminder for a dentist) and T15 (customer record is active, so "lapsed" is contradicted) stay suppressed on purpose.
+- **Risk of this choice.** The independent graders flagged T03/T04/T14 because the scope lists only promotional offers. Those lines also scored lowest (about 4.7/10), so they are the weakest sends. The alternative is a guaranteed empty row.
+- **Real-LLM build.** Gemini Flash-Lite, 84 calls, p50 6.1 s, p95 12.9 s, 0 errors. 26 lines come from the LLM path, 2 are deterministic fallbacks, 2 are suppressed. Many LLM lines are only light rewrites of the template.
+- **Independent regrade (fresh graders, 2 replicates, 17 lines that differ).** Template mean 6.56/10, LLM mean 6.55/10. No measurable quality gain. The LLM lines had fewer ungrounded-claim flags (12 of 17 lines vs 17 of 17). The final file takes the LLM version, except T03, which uses the template line (4.7 vs 3.9).
+- **Verified.** pytest 378 passed (17 s). `tools/smoke.py` all passed. `tools/load_test.py` at 10 rps for 30 s: 0 5xx, tick p95 39 ms, max 62 ms (fallback-only server). `tools/llm_check.py` passed for Gemini and Groq.
+- **Not verified.** The real judge score, the official `judge_simulator.py` run with a judge model, and public deployment. The grader is stricter than the case-study authors, so these numbers are lower bounds.
+- **Environment note.** Importing the `anthropic` package took minutes on a cold disk. Warming the venv files once fixed it. It was never a code bug.

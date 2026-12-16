@@ -313,9 +313,9 @@ def pair(data, test_id):
 
 def test_valid_llm_text_is_used(data):
     c = cfg()
-    llm = FakeLLM(c, lambda b: {"body": b["reference_draft"].replace("Want me to draft", "Shall I draft", 1)})
+    llm = FakeLLM(c, lambda b: {"body": b["reference_draft"].replace("you're at", "you've reached", 1)})
     d = compose_full(*pair(data, "T22"), engine=Engine(c, llm=llm))
-    assert d.source == "llm" and "Shall I draft" in d.body
+    assert d.source == "llm" and "you've reached 145 reviews" in d.body
 
 
 def test_invented_number_is_rejected_then_fixed_on_retry(data):
@@ -379,18 +379,24 @@ def test_transient_api_failure_is_not_cached(data):
 
 
 def test_draft_messages_keep_the_draft_verbatim(data):
+    from vera.writer import assemble
+
     c = cfg()
-    eng = Engine(c, llm=FakeLLM(c, lambda b: {"intro": "Here's a first version you can edit:", "closing": "Reply CONFIRM and I'll turn this into a ready-to-send WhatsApp message and Google post."}))
+    wording = {"intro": "Here's a first version you can edit:", "closing": "Reply CONFIRM and I'll turn this into a ready-to-send WhatsApp message and Google post."}
+    eng = Engine(c, llm=FakeLLM(c, lambda b: wording))
     d = compose_full(*pair(data, "T01"), engine=eng)
-    assert d.plan.draft.strip() in d.body
-    assert d.body.startswith("Here's a first version")
+    assert d.body.count(d.plan.draft.strip()) == 1
+    assert assemble(d, wording).split("\n\n")[1] == d.plan.draft
 
 
-def test_light_consent_message_must_keep_its_optout(data):
+def test_ineligible_customer_never_reaches_the_llm(data):
     c = cfg()
     eng = Engine(c, llm=FakeLLM(c, lambda b: {"body": b["reference_draft"].replace("(Reply STOP to opt out.)", "")}))
-    d = compose_full(*pair(data, "T03"), engine=eng)
-    assert d.source == "fallback" and "STOP" in d.body
+    cat, m, t, cust = pair(data, "T03")
+    cust = json.loads(json.dumps(cust))
+    cust["preferences"]["reminder_opt_in"] = False
+    d = compose_full(cat, m, t, cust, engine=eng)
+    assert not d.sendable and d.body == "" and eng.llm.calls == 0
 
 
 def test_prompt_contains_only_the_fact_sheet_and_marks_quotes_as_data(data):

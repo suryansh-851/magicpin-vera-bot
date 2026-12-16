@@ -93,11 +93,12 @@ def where(ctx: Ctx) -> str:
 FAMILY_RULES = [
     ("review_reply", r"\breply to (those|the|your) reviews?\b|\breviews? ka\b.*\breply\b|\bone-line fix note\b"),
     ("wa_supply", r"\breplacement steps\b|\bnote for those customers\b"),
-    ("wa_review", r"\bquick review\b|\breview ke liye\b|\basking for a (quick )?review\b"),
+    ("wa_review", r"\b(?:quick|honest) review\b|\breview ke liye\b|\basking for a (quick )?review\b"),
     ("wa_status", r"\bwhatsapp status\b|\bstatus draft\b|\bdelivery-first\b"),
     ("wa_retention", r"\bretention push\b|\battendance challenge\b|\bengaged\b"),
     ("wa_winback", r"\bwe miss you\b|\bwin[- ]?back\b|\bregulars?\b|\bwhatsapp\b"),
     ("checklist", r"\bchecklist\b"),
+    ("delivery_setup", r"\bsteps to (?:add|set up) delivery\b|\bdelivery (?:set up|add) karne ke steps\b"),
     ("verify", r"\bverif(y|ying|ication)\b"),
     ("renewal", r"\brenewal\b|\brenew\b"),
     ("plan", r"\bfestival-window\b|\bwindow (ke liye )?(ek )?(simple )?plan\b|\bsimple plan\b"),
@@ -123,7 +124,10 @@ def family(topic: Topic) -> str:
 def action_phrase(topic: Topic) -> str:
     """'Want me to draft a Google post that leads with that?' -> 'draft a Google post that leads with that' ('' if not that shape)."""
     m = re.match(r"^(?:want me to|shall i|should i|do you want me to)\s+(.+?)\?", topic.plan.ask.strip(), re.I)
-    return m.group(1).strip() if m else ""
+    if m:
+        return m.group(1).strip()
+    m = re.match(r"^reply yes for (.+?)\.$", topic.plan.ask.strip(), re.I)
+    return f"share {m.group(1)}" if m else ""
 
 
 KIND_LABEL = {
@@ -170,11 +174,16 @@ def key_points(topic: Topic, limit: int = 3) -> list:
 def _post(topic: Topic) -> str:
     ctx = topic.ctx
     offs = offers(ctx)
+    if topic.plan.action_subject:
+        subject = topic.plan.action_subject
+        if topic.plan.action_channel == "call":
+            return f"Call {where(ctx)} to ask about {subject}."
+        return f"Curious about {subject}? Message {where(ctx)} to ask about options."
     if offs:
         _fact(topic, "draft_offer", f"Active offer: {offs[0]}.", "merchant.offers")
         head = f"{where(ctx)} — {offs[0]}."
-    elif suggested_offer(ctx):
-        head = f"{where(ctx)} — {suggested_offer(ctx)}."
+    elif proposal := suggested_offer(ctx):
+        head = f"Offer idea to approve before posting: {proposal}."
     else:
         head = {"dentists": f"Book your check-up at {where(ctx)}.", "salons": f"Book your slot at {where(ctx)}.",
                 "gyms": f"Come train with us at {where(ctx)}.", "restaurants": f"Come visit us at {where(ctx)}.",
@@ -320,12 +329,20 @@ def _plan(topic: Topic) -> str:
 
 def _renewal(topic: Topic) -> str:
     f = topic.ctx.facts
-    lines = [f.text(k).rstrip(".") for k in ("renewal", "expiry", "last30") if f.text(k)]
+    lines = [f.text(k).rstrip(".") for k in ("renewal", "expiry") if f.text(k)]
+    lines.append("Check your subscription for the current price and term, then use the renewal option if those terms suit you.")
     return "\n".join("• " + x for x in lines[:3])
 
 
+def _delivery_setup(topic: Topic) -> str:
+    return ("• Check whether your listing has a delivery option.\n"
+            "• Add the delivery area and minimum order only if you have confirmed them.\n"
+            "• Preview the listing before you publish the change.")
+
+
 BUILDERS = {"post": _post, "wa_status": _wa_status, "wa_retention": _wa_retention, "summary": _summary, "wa_winback": _wa_winback, "wa_review": _wa_review, "wa_supply": _wa_supply, "review_reply": _review_reply,
-            "note": _note, "checklist": _checklist, "verify": _verify, "plan": _plan, "renewal": _renewal}
+            "note": _note, "checklist": _checklist, "verify": _verify, "plan": _plan, "renewal": _renewal,
+            "delivery_setup": _delivery_setup}
 
 INTRO = {  # what we call it in the sentence before the draft: (en, hinglish)
     "post": ("a first draft of the Google post (edit freely)", "Google post ka pehla draft ye raha (jo chahein edit kar lijiye)"),
@@ -339,6 +356,7 @@ INTRO = {  # what we call it in the sentence before the draft: (en, hinglish)
     "note": ("the short note (edit freely)", "chhota note ye raha (edit kar sakte hain)"),
     "checklist": ("the checklist", "checklist ye rahi"),
     "verify": ("the steps", "steps ye rahe"),
+    "delivery_setup": ("the delivery listing checklist", "delivery listing ki checklist ye rahi"),
     "plan": ("a simple plan", "ek simple plan ye raha"),
     "renewal": ("where your plan stands", "aapka plan abhi kahan hai"),
 }

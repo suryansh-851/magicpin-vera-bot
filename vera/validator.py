@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from .context import Ctx, Plan
+from .grounding import verify as verify_grounding
 from .normalize import GLOBAL_TABOO, MONTHS, WEEKDAYS, looks_hinglish, number_tokens
 
 URL_RE = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|in|co|org|net|io|me|app|link)\b)", re.I)
@@ -38,6 +39,14 @@ ACTION_CLAIMS = [
 CTA_PHRASES = re.compile(r"(reply|want me|shall we|would you|should i|can i|do you|which|what|how|kya|chahein|likhiye|likh dijiye|bataiye|bata dijiye|"
                          r"tell (us|me)|let (us|me) know|send (us|me)|message (us|me)|write (to )?(us|me)|just say|bata do|batao|likh do|bhej dijiye|bhej do|bhejiye|"
                          r"\?)", re.I)
+_CAUSE = re.compile(r"\b(?:because|as a result of|as a direct result of|driven by|caused by|thanks to|"
+                    r"led to|resulted in|which is why|the reason (?:is|was)|due to|(?:began|started) after)\b[^.!?]{0,65}", re.I)
+_METRIC_CHANGE = re.compile(r"\b(calls?|views?|leads?|directions?)\s+(?:(?:were|are|have|has)\s+)?"
+                            r"(up|rose|increased|climbed|grew|down|fell|dropped|declined|decreased)\s+"
+                            r"(?:by\s+)?(\d+(?:\.\d+)?)\s*%"
+                            r"(?:\s+(this week|this month|yesterday|(?:in|over) (?:the )?(?:last|past) \d{1,4} days?)\b)?", re.I)
+_UP = {"up", "rose", "increased", "climbed", "grew"}
+_WINDOW_DAYS = {"this week": 7, "this month": 30, "yesterday": 1}
 
 
 _CASES: list = []
@@ -131,7 +140,7 @@ def _dates_in(text: str) -> set:
 
 
 def check(body: str, ctx: Ctx, plan: Optional[Plan] = None, cta: Optional[str] = None,
-          previous: Iterable = (), relax_length: bool = False) -> Result:
+          previous: Iterable = (), relax_length: bool = False, verify_claims: bool = True) -> Result:
     errs: list = []
     text = body or ""
     low = text.lower()
@@ -150,8 +159,6 @@ def check(body: str, ctx: Ctx, plan: Optional[Plan] = None, cta: Optional[str] =
     extra = set(number_tokens(" ".join([ctx.biz, ctx.locality, ctx.city, ctx.owner, ctx.sal])))  # "Studio11", "Sector 17"
     if cta == "multi_choice_slot" or (plan and (plan.cta == "multi_choice_slot" or plan.options)):
         extra |= {"1", "2"}
-    if re.search(r"\b30[- ]day", low) and False:
-        extra.add("30")
     for tok in number_tokens(text):
         if tok in allowed or tok in extra:
             continue
@@ -166,6 +173,14 @@ def check(body: str, ctx: Ctx, plan: Optional[Plan] = None, cta: Optional[str] =
 
     # 4. proper nouns -------------------------------------------------------
     corpus = ctx.facts.corpus()
+    prices = set(number_tokens(" ".join(re.findall(r"₹\s*([\d,.]+)", corpus))))
+    quoted_prices = set(number_tokens(" ".join(re.findall(r"(?:₹|\b(?:rs\.?|inr)\s+)\s*([\d,.]+)", low))))
+    if quoted_prices - prices:
+        errs.append("a quoted price is not an approved price in the facts")
+    for precision in re.findall(r"\b(?:right after|immediately after|as a direct result|solely because)\b", low):
+        if precision not in corpus:
+            errs.append("unsupported timing or causal relationship")
+            break
     words_ok = set(re.findall(r"[a-z][a-z'&-]*", corpus))
     for s in _sentences(_body_without_draft(text, plan)):
         toks = re.findall(r"[A-Za-z][A-Za-z'&-]*", s)
@@ -237,6 +252,35 @@ def check(body: str, ctx: Ctx, plan: Optional[Plan] = None, cta: Optional[str] =
 
     # 9. the lead fact must really be there ---------------------------------
     if plan is not None:
+        if plan.lead:
+            if verify_claims:
+                errs.extend(verify_grounding(body, ctx, plan))
+            allowed_text = " ".join((plan.greeting, plan.lead, *plan.supports, plan.ask, plan.optout)).lower()
+            for match in _CAUSE.finditer(main):
+                if match.group(0).lower().strip() not in allowed_text:
+                    errs.append("causal wording changes the planner's evidence")
+                    break
+            reference_changes = _metric_changes(allowed_text)
+            for metric, changes in _metric_changes(main).items():
+                reference = reference_changes.get(metric, {})
+                if changes.keys() - reference.keys():
+                    errs.append("a change in performance switched metric, direction, or value")
+                    break
+                if any(windows and reference[change] and windows - reference[change] for change, windows in changes.items()):
+                    errs.append("a comparison changed the performance window")
+                    break
+        if plan.draft and plan.lead:
+            opening = text.split(plan.draft, 1)[0]
+            if set(number_tokens(opening)) - set(number_tokens(plan.lead)):
+                errs.append("the draft introduction added a number outside its planned opening")
+        normalized = re.sub(r"\s+", " ", low)
+        for claim in plan.protected_claims:
+            if re.sub(r"\s+", " ", claim.lower()).strip() not in normalized:
+                errs.append("a protected claim lost its wording or comparison")
+                break
+        if plan.ask and (plan.options or plan.slots or (plan.draft and cta == "binary_confirm_cancel")):
+            if re.sub(r"\s+", " ", plan.ask.lower()) not in normalized:
+                errs.append("the planned response options or confirmation wording changed")
         have = set(number_tokens(text))
         for n in plan.lead_numbers:
             n = str(n)
@@ -261,3 +305,14 @@ def check(body: str, ctx: Ctx, plan: Optional[Plan] = None, cta: Optional[str] =
             break
 
     return Result(not errs, errs)
+
+
+def _metric_changes(text: str) -> dict:
+    changes: dict = {}
+    for metric, direction, value, window in _METRIC_CHANGE.findall(text.lower()):
+        shifts = changes.setdefault(metric.rstrip("s"), {})
+        windows = shifts.setdefault((direction in _UP, float(value)), set())
+        if window:
+            days = _WINDOW_DAYS.get(window)
+            windows.add(days if days is not None else int(re.search(r"\d+", window).group()))
+    return changes

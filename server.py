@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import math
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request
@@ -33,28 +35,59 @@ def _iso_ms(d: Optional[dt.datetime] = None) -> str:
 
 
 async def _read_json(request: Request, limit: int):
+    raw = bytearray()
     try:
-        raw = await request.body()
+        async with asyncio.timeout(3.0):
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > limit:
+                    return None, "payload_too_large"
+                raw.extend(chunk)
     except Exception:
         return None, "unreadable_body"
-    if len(raw) > limit:
-        return None, "payload_too_large"
     try:
-        v = json.loads(raw.decode("utf-8") if raw else "")
-    except Exception:
+        v = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant, parse_float=_finite_float)
+    except (ValueError, RecursionError):
         return None, "invalid_json"
     if not isinstance(v, dict):
         return None, "invalid_body"
+    nodes = [(v, 0)]
+    while nodes:
+        node, depth = nodes.pop()
+        if depth > 64:
+            return None, "body_too_deep"
+        if isinstance(node, dict):
+            nodes.extend((value, depth + 1) for value in node.values())
+        elif isinstance(node, list):
+            nodes.extend((value, depth + 1) for value in node)
     return v, None
+
+
+def _invalid_constant(value: str):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite number")
+    return value
 
 
 def create_app(cfg: Optional[config_mod.Config] = None, state: Optional[BotState] = None) -> FastAPI:
     cfg = cfg or config_mod.load()
     state = state or BotState(cfg)
     started_iso = _iso_ms()
-    app = FastAPI(title="Vera bot", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            state.reset()
+            await state.engine.llm.aclose()
+
+    app = FastAPI(title="Vera bot", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.bot = state
-    background: set = set()
 
     @app.exception_handler(RequestValidationError)
     async def _validation(_request, exc):  # never 422
@@ -63,15 +96,19 @@ def create_app(cfg: Optional[config_mod.Config] = None, state: Optional[BotState
     # -- context ---------------------------------------------------------------
     @app.post("/v1/context")
     async def context(request: Request):
+        generation = state.generation
         body, err = await _read_json(request, cfg.max_body_bytes)
         if err:
             return JSONResponse({"accepted": False, "reason": err, "details": "body must be a JSON object under 500 KB"}, status_code=400)
+        if state.generation != generation:
+            return JSONResponse({"accepted": False, "reason": "evaluation_reset"}, status_code=409)
         scope, cid, version, payload = body.get("scope"), body.get("context_id"), body.get("version"), body.get("payload")
         if scope not in VALID_SCOPES:
             return JSONResponse({"accepted": False, "reason": "invalid_scope", "details": f"scope must be one of {list(VALID_SCOPES)}"}, status_code=400)
-        if not isinstance(cid, str) or not cid.strip():
+        if not isinstance(cid, str) or not cid.strip() or not cid.isprintable() or any(0xd800 <= ord(c) <= 0xdfff for c in cid):
             return JSONResponse({"accepted": False, "reason": "invalid_context_id", "details": "context_id must be a non-empty string"}, status_code=400)
-        if isinstance(version, bool) or not isinstance(version, (int, float)) or int(version) != version or version < 0:
+        valid_version = type(version) is int or (type(version) is float and math.isfinite(version) and version.is_integer())
+        if not valid_version or version < 0:
             return JSONResponse({"accepted": False, "reason": "invalid_version", "details": "version must be a non-negative integer"}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"accepted": False, "reason": "invalid_payload", "details": "payload must be a JSON object"}, status_code=400)
@@ -81,22 +118,21 @@ def create_app(cfg: Optional[config_mod.Config] = None, state: Optional[BotState
             return JSONResponse({"accepted": False, "reason": "stale_version", "current_version": current}, status_code=409)
         state.observe_clock(parse_now(body.get("delivered_at")))
         if scope == "trigger" and cfg.precompose:
-            t = asyncio.get_running_loop().create_task(precompose(state, cid))
-            background.add(t)
-            t.add_done_callback(background.discard)
+            precompose(state, cid)
         return {"accepted": True, "ack_id": f"ack_{cid}_v{version}", "stored_at": _iso_ms()}
 
     # -- tick ------------------------------------------------------------------
     @app.post("/v1/tick")
     async def tick(request: Request):
+        generation = state.generation
         try:
             body, err = await _read_json(request, cfg.max_body_bytes)
-            if err or body is None:
+            if err or body is None or state.generation != generation:
                 return {"actions": []}
             now = parse_now(body.get("now")) or state.clock or dt.datetime.now(dt.timezone.utc)
             ids = body.get("available_triggers")
             ids = [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
-            actions = await asyncio.wait_for(run_tick(state, now, ids), timeout=cfg.tick_deadline_s + 1.0)
+            actions = await asyncio.wait_for(run_tick(state, now, ids), timeout=min(8.0, cfg.tick_deadline_s + 0.3))
             return {"actions": actions[: cfg.max_actions]}
         except Exception:   # includes the outer timeout: an empty tick is always a valid answer
             return {"actions": []}
@@ -104,13 +140,14 @@ def create_app(cfg: Optional[config_mod.Config] = None, state: Optional[BotState
     # -- reply -----------------------------------------------------------------
     @app.post("/v1/reply")
     async def reply(request: Request):
+        generation = state.generation
         safe_wait = {"action": "wait", "wait_seconds": 1800, "rationale": "Could not interpret the request; backing off."}
         try:
             body, err = await _read_json(request, cfg.max_body_bytes)
-            if err or body is None:
+            if err or body is None or state.generation != generation:
                 return safe_wait
             req = replies.Req.from_body(body, state.clock or dt.datetime.now(dt.timezone.utc))
-            res = await asyncio.wait_for(replies.handle(state, req), timeout=cfg.reply_deadline_s)
+            res = await asyncio.wait_for(replies.handle(state, req), timeout=min(26.0, cfg.reply_deadline_s))
             if not isinstance(res, dict) or res.get("action") not in _ALLOWED_ACTIONS:
                 return safe_wait
             if res["action"] == "send" and not (isinstance(res.get("body"), str) and res["body"].strip()):
@@ -132,8 +169,6 @@ def create_app(cfg: Optional[config_mod.Config] = None, state: Optional[BotState
 
     @app.post("/v1/teardown")
     async def teardown():
-        for t in list(background):
-            t.cancel()
         state.reset()
         return {"status": "ok", "wiped": True}
 

@@ -16,12 +16,14 @@ _ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _DMON = re.compile(r"\b(\d{1,2})\s+(" + "|".join(MONTHS) + r")[a-z]*\b", re.I)
 
 
-@dataclass
+@dataclass(frozen=True)
 class Fact:
     key: str
     text: str
     source: str
-    derived: bool = False  # True when it is arithmetic / a labelled suggestion
+    derived: bool = False
+    kind: str = "verified"
+    parents: tuple[str, ...] = ()
 
 
 @dataclass
@@ -29,12 +31,17 @@ class FactSheet:
     facts: list = field(default_factory=list)
     _names: set = field(default_factory=set)
 
-    def add(self, key: str, text: str, source: str, derived: bool = False) -> str:
+    def add(self, key: str, text: str, source: str, derived: bool = False,
+            *, kind: str = "", parents: tuple[str, ...] = ()) -> str:
         if not text:
             return key
         self.facts = [f for f in self.facts if f.key != key]
-        self.facts.append(Fact(key, text, source, derived))
+        kind = kind or ("proposal" if source.startswith("category.offer_catalog") else "derived" if derived else "verified")
+        self.facts.append(Fact(key, text, source, derived, kind, parents))
         return key
+
+    def fork(self) -> FactSheet:
+        return FactSheet(list(self.facts), set(self._names))
 
     def has(self, key: str) -> bool:
         return any(f.key == key for f in self.facts)
@@ -72,5 +79,5 @@ class FactSheet:
         return out
 
     def to_list(self) -> list:
-        return [{"id": f.key, "fact": f.text, "source": f.source,
-                 **({"note": "derived/suggestion"} if f.derived else {})} for f in self.facts]
+        return [{"id": f.key, "fact": f.text, "source": f.source, "kind": f.kind,
+                 **({"depends_on": f.parents} if f.parents else {})} for f in self.facts]

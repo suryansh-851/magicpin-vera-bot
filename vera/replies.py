@@ -21,8 +21,11 @@ from typing import Any, Optional
 from . import drafts, intents, validator
 from .context import Ctx, Plan
 from .decide import decide
-from .normalize import as_dict, as_list, as_str, looks_hinglish, merchant_lang_mode, sanitize, trigger_merchant_id
+from .evidence import consent_mode
+from .normalize import as_dict, as_list, as_str, looks_hinglish, merchant_lang_mode, sanitize, slot_text, trigger_merchant_id
+from .semantic_verifier import audit_facts
 from .state import BotState, Conversation, MerchantState, parse_now
+from .tick import resolve_inputs
 
 WAIT_DEFAULT = 1800
 DAY = 86400
@@ -54,9 +57,9 @@ class Req:
         msg = msg if isinstance(msg, str) else ("" if msg is None else str(msg))
         role = s("from_role").lower().strip()
         tn = body.get("turn_number")
-        tn = int(tn) if isinstance(tn, (int, float)) and not isinstance(tn, bool) and tn >= 0 else None
+        tn = tn if type(tn) is int and tn >= 0 else None
         return cls(s("conversation_id").strip(), s("merchant_id").strip(), s("customer_id").strip() or None,
-                   "customer" if role == "customer" else "merchant", msg[:4000], parse_now(body.get("received_at")) or fallback_now, tn)
+                   role or "merchant", msg[:4000], parse_now(body.get("received_at")) or fallback_now, tn)
 
 
 @dataclass
@@ -157,7 +160,7 @@ def synthetic_topic(state: BotState, merchant_id: str) -> drafts.Topic:
         if store.resolve("merchant", trigger_merchant_id(trg)) != mid or trg.get("customer_id"):
             continue
         try:
-            d = decide(category, merchant, trg, None)
+            d = decide(category, merchant, trg, None, weights=state.cfg.opportunity_weights)
         except Exception:
             continue
         if not d.sendable or d.send_as != "vera":
@@ -174,32 +177,63 @@ def synthetic_topic(state: BotState, merchant_id: str) -> drafts.Topic:
     return drafts.Topic(ctx=ctx, plan=_generic_plan(ctx), synthetic=True)
 
 
-def resolve(state: BotState, req: Req) -> Conversation:
+def resolve(state: BotState, req: Req) -> Optional[Conversation]:
     """The conversation for this reply. Unknown ids never fail: we reuse the topic of the merchant's latest thread."""
+    store = state.store
+    if req.from_role not in ("merchant", "customer") or (req.from_role == "merchant" and req.customer_id):
+        return None
+    customer = req.from_role == "customer"
+    mid = store.resolve("merchant", req.merchant_id) or req.merchant_id
+    customer_id = store.resolve("customer", req.customer_id) or req.customer_id
     conv = state.conversations.get(req.conversation_id) if req.conversation_id else None
     if conv is not None:
+        if (customer != bool(conv.customer_id) or (mid and mid != conv.merchant_id)
+                or (customer_id and customer_id != conv.customer_id)):
+            return None
+        mid, customer_id = conv.merchant_id, conv.customer_id
+    if customer:
+        record = store.get("customer", customer_id)
+        if not isinstance(record, dict) or not mid or store.resolve("merchant", record.get("merchant_id")) != mid:
+            return None
+    if conv is not None:
         return conv
-    mid = state.store.resolve("merchant", req.merchant_id) or req.merchant_id or ""
     src = None
     if mid:
         for c in reversed(list(state.conversations.values())):
-            if c.merchant_id in (mid, req.merchant_id) and (not req.customer_id or c.customer_id == req.customer_id) \
-                    and (req.from_role == "customer") == (c.send_as == "merchant_on_behalf"):
+            if c.merchant_id == mid and c.customer_id == customer_id and not c.ended:
                 src = c
                 break
     cid = req.conversation_id or f"conv_unknown_{len(state.conversations) + 1}"
-    conv = Conversation(id=cid, merchant_id=mid, customer_id=req.customer_id, trigger_id=src.trigger_id if src else "",
+    conv = Conversation(id=cid, merchant_id=mid, customer_id=customer_id, trigger_id=src.trigger_id if src else "",
                         kind=src.kind if src else "unknown", send_as=src.send_as if src else ("merchant_on_behalf" if req.from_role == "customer" else "vera"),
                         cta=src.cta if src else "open_ended", plan=src.plan if src else None)
     if src is not None:       # same topic, fresh thread: stage / ended / history are NOT inherited
-        conv.decision, conv.topic = src.decision, src.topic
+        conv.decision, conv.topic_versions = src.decision, src.topic_versions
         conv.pending = {"slots": list(as_list(src.pending.get("slots"))),
                         "options": list(as_list(src.pending.get("options"))), "option_kind": src.pending.get("option_kind", "")}
+    elif customer:
+        return None
     state.conversations[cid] = conv
     return conv
 
 
-def topic_of(state: BotState, conv: Conversation) -> drafts.Topic:
+def topic_of(state: BotState, conv: Conversation, now: Optional[dt.datetime] = None) -> drafts.Topic:
+    versions = state.topic_revision(conv, now)
+    if conv.topic_versions is not None and versions != conv.topic_versions:
+        latest = resolve_inputs(state, conv.trigger_id) if conv.trigger_id else None
+        conv.topic = None
+        if latest is not None:
+            category, merchant, trigger, customer, _ = latest
+            revised = decide(category, merchant, trigger, customer, weights=state.cfg.opportunity_weights,
+                             now=now if not state.cfg.replay_expired_fixtures else None)
+            if conv.customer_id and (list(revised.plan.slots) != _slots(conv)
+                                     or list(revised.plan.options) != conv.pending.get("options", [])):
+                conv.pending.update(slots=[], options=[], stale_slots=True)
+            if conv.pending.get("draft"):
+                conv.pending.pop("draft", None)
+                conv.stage = "opened"
+            conv.decision, conv.plan = revised, revised.plan
+    conv.topic_versions = versions
     if conv.topic is None:
         if conv.decision is not None:
             conv.topic = _topic_from_decision(conv.decision)
@@ -208,6 +242,15 @@ def topic_of(state: BotState, conv: Conversation) -> drafts.Topic:
     latest = state.store.get("merchant", conv.merchant_id) if conv.merchant_id else None
     if isinstance(latest, dict):          # answers and drafts use the merchant's CURRENT record, not the snapshot from our opening message
         conv.topic.ctx.merchant = sanitize(latest)
+    if now is not None and not state.cfg.replay_expired_fixtures:
+        conv.topic.ctx._now = now
+        if conv.customer_id and _slots(conv):
+            payload = conv.topic.ctx.payload
+            for slot in as_list(payload.get("available_slots") or payload.get("next_session_options")):
+                starts = parse_now(as_dict(slot).get("iso"))
+                if starts and starts <= now and slot_text(slot) in _slots(conv):
+                    conv.pending.update(slots=[], options=[], stale_slots=True)
+                    break
     return conv.topic
 
 
@@ -263,7 +306,7 @@ def mv_stop(conv, ms, intent, req, topic, lang) -> Reply:
     until = ms.opt_out_until.strftime("%d %b")
     why = "hostile and asking us to stop" if intent.detail.get("hostile") else "asking us to stop"
     return _end(f"The merchant is {why}. Closing this conversation and pausing every proactive message to them for {OPT_OUT_DAYS} days "
-                f"(until {until}). A later clear 'yes' from them would lift the pause.", "stop")
+                f"(until {until}). The merchant can explicitly resume messages.", "stop")
 
 
 def mv_hostile(conv, ms, intent, req, topic, lang, v) -> Reply:
@@ -375,13 +418,29 @@ def mv_question(conv, ms, intent, req, topic, lang, v) -> Reply:
         intro = _say(lang, _pick(["I don't have that in front of me, so I won't guess.", "That isn't something I have data on, so I'd rather not guess."], v),
                      "Ye detail mere paas nahi hai, isliye andaza nahi lagaunga.")
         why = "Question we have no data for: said so instead of guessing, then back to the topic."
-    bridge = _say(lang, f"Coming back to {drafts.topic_label(topic)}:", "Wapas topic pe:")
-    return Reply("send", why, intro=f"{intro} {bridge}", ask=ask, cta=cta, kind="question", inline=True)
+    if conv.stage in ("delivered", "done"):
+        return Reply("send", why, intro=intro, cta="none", kind="question", inline=True)
+    return Reply("send", why, intro=intro, ask=ask, cta=cta, kind="question", inline=True)
 
 
 def _closing_confirm(lang: str, v: int) -> str:
     return _say(lang, _pick(["Reply CONFIRM and I'll finalise it.", "Reply CONFIRM to lock this version.", "Reply CONFIRM to go ahead."], v),
                 _pick(["CONFIRM likh dijiye, hum ise final kar denge.", "Theek lage to CONFIRM likhiye."], v))
+
+
+def mv_objection(conv, ms, intent, req, topic, lang, v) -> Reply:
+    if intent.kind == "negotiation":
+        conv.pending["omit_price"] = True
+        price = drafts.lookup(topic, ["offer"], hl=(lang == "hinglish"), msg=req.message)
+        intro = price or _say(lang, "I don't have an approved price to quote.", "Abhi mere paas approved price nahi hai.")
+        ask = _say(lang, "I can prepare a version that leaves the price open. Want that draft?",
+                   "Price khula rakh kar draft bana sakta hoon. Aisa draft chahiye?")
+    else:
+        intro = _say(lang, "Fair point. We can keep this small and start with a draft you can review.",
+                     "Sahi baat hai. Ek chhota draft bana sakte hain jo aap pehle dekh lein.")
+        ask = _say(lang, "What would make it useful for you?", "Aapke liye kya useful rahega?")
+    return Reply("send", "Responded to the concern while leaving unapproved commercial terms open.",
+                 intro=intro, ask=ask, cta="open_ended", kind=intent.kind, inline=True)
 
 
 def mv_commit(conv, ms, intent, req, topic, lang, v) -> Reply:
@@ -409,6 +468,10 @@ def mv_commit(conv, ms, intent, req, topic, lang, v) -> Reply:
                                   _say(lang, f"Sure, {sal}. Tell me the answer in one line and I'll build the draft.",
                                        f"Theek hai, {sal}. Ek line mein jawab bata dijiye, phir hum draft bana denge.")], v), cta="open_ended", kind="commit", inline=True)
     fam, text = drafts.artifact(topic, fam)
+    if conv.pending.get("omit_price"):
+        text = "\n".join(line for line in text.splitlines() if not re.search(r"₹|\b(?:Rs\.?|INR)\s+\d", line, re.I))
+        if not text.strip():
+            text = f"Message {topic.ctx.biz} for details."
     opener = _pick([_say(lang, f"Great, {sal}.", f"Badhiya, {sal}."), _say(lang, f"On it, {sal}.", f"Chaliye, {sal}."),
                     _say(lang, f"Perfect, {sal}.", f"Theek hai, {sal}.")], v)
     pts: list = []
@@ -441,6 +504,9 @@ def mv_commit(conv, ms, intent, req, topic, lang, v) -> Reply:
         cta = "none"
     elif fam == "verify":
         ask = _say(lang, "Once it's verified, tell me and the next step is your first Google post.", "Verify ho jaye to bata dijiye, phir pehla Google post banate hain.")
+        cta = "none"
+    elif fam == "delivery_setup":
+        ask = _say(lang, "If a step is unclear, tell me where you got stuck.", "Koi step unclear ho to bata dijiye.")
         cta = "none"
     else:
         ask, cta = _closing_confirm(lang, v), "binary_confirm_cancel"
@@ -514,12 +580,21 @@ def customer_move(conv, ms, intent, req, topic, lang, v, state) -> Reply:
         return _end("The customer asked us to stop (or was upset). Closing and never messaging this customer again.", k)
     if k == "auto_reply":
         conv.auto_count += 1
+        state.customer_waits[key] = req.now + dt.timedelta(days=1 if conv.auto_count == 1 else 3)
         if conv.auto_count == 1:
             return _wait(DAY, "Canned auto-reply from the customer's number; waiting a day instead of replying to a machine.", "auto_reply")
         conv.ended, conv.stage = True, "closed"
         return _end("Canned auto-reply twice from the customer's number; no real engagement, closing.", "auto_reply")
+    if conv.pending.get("stale_slots") and k in ("slot", "commit", "reschedule", "other"):
+        conv.pending.pop("stale_slots", None)
+        conv.pending["awaiting_time"] = True
+        return Reply("send", "The original choices changed. Asked for a current preference without reusing an old slot.",
+                     intro=_say(lang, "Those times have changed.", "Woh times badal gaye hain."),
+                     ask=_say(lang, "What day and time work for you?", "Aapko kaun sa din aur time chalega?"),
+                     cta="open_ended", kind="reschedule", inline=True)
     if k == "later":
         secs = int(intent.detail.get("wait") or 7200)
+        state.customer_waits[key] = req.now + dt.timedelta(seconds=secs)
         return _wait(secs, "The customer asked for time; waiting without sending anything.", "later")
     if k in ("decline", "thanks") and not (k == "thanks" and conv.stage == "opened" and slots):
         conv.ended, conv.stage = True, "closed"
@@ -557,15 +632,15 @@ def customer_move(conv, ms, intent, req, topic, lang, v, state) -> Reply:
         conv.pending["chosen"] = chosen
         conv.stage = "done"
         return Reply("send", f"Customer picked option {n}; confirmed exactly that slot. Wording is 'we'll hold it', not 'booked', because we only hold it for the merchant's team.",
-                     intro=_say(lang, f"Done — we'll hold {chosen} for you at {biz}. See you then!",
-                                f"Theek hai — {chosen} ka slot hum aapke liye hold kar lenge. {biz} mein milte hain!"), cta="none", kind="slot", inline=True)
+                     intro=_say(lang, f"Noted: {chosen} at {biz}. The team can hold it once they confirm.",
+                                f"Theek hai — {chosen} note kar liya. {biz} ki team confirm karke slot hold kar sakti hai."), cta="none", kind="slot", inline=True)
     yes_like = k == "commit" or (k == "thanks" and bool(slots))
     if yes_like and len(slots) == 1:
         conv.pending["chosen"] = slots[0]
         conv.stage = "done"
         return Reply("send", "Customer said yes to the single slot we offered; confirmed it with 'we'll hold it' wording.",
-                     intro=_say(lang, f"Done — we'll hold {slots[0]} for you at {biz}. See you then!",
-                                f"Theek hai — {slots[0]} ka slot hum aapke liye hold kar lenge. {biz} mein milte hain!"), cta="none", kind="commit", inline=True)
+                     intro=_say(lang, f"Noted: {slots[0]} at {biz}. The team can hold it once they confirm.",
+                                f"Theek hai — {slots[0]} note kar liya. {biz} ki team confirm karke slot hold kar sakti hai."), cta="none", kind="commit", inline=True)
     if (yes_like or k == "slot") and len(slots) >= 2:
         a, b = slots[0], slots[1]
         return Reply("send", "Customer said yes but did not pick a slot; asked once which of the two offered slots.",
@@ -623,18 +698,19 @@ def _update_merchant_memory(ms: MerchantState, intent: intents.Intent, msg: str,
 def core(state: BotState, req: Req, conv: Optional[Conversation] = None) -> tuple:
     """Deterministic reply. Returns (Reply, conv, topic, intent, lang)."""
     conv = conv or resolve(state, req)
-    topic = topic_of(state, conv)
     customer = req.from_role == "customer"
-    ms = state.merchant(conv.merchant_id or req.merchant_id or "")
+    topic = topic_of(state, conv, req.now)
+    ms = (conv.merchant_state or MerchantState()) if customer else state.merchant(conv.merchant_id)
     conv.merchant_state = ms
     state.observe_clock(req.now)
     slots = _slots(conv)
     last_cta = conv.cta
     n_choices = len(slots) or len([o for o in as_list(conv.pending.get("options")) if isinstance(o, str)])
-    intent = intents.classify(req.message, n_slots=n_choices, last_cta=last_cta)
+    intent = intents.classify(req.message, n_slots=n_choices, last_cta=last_cta, awaiting_confirm=conv.stage == "delivered")
     # the same long canned text again (even in another conversation) is an auto-reply, whatever it says
     norm = _norm(req.message)
-    if intent.kind not in ("stop", "hostile", "empty") and len(norm) >= 25 and norm in ms.recent_texts:
+    earlier = conv.inbound_texts if customer else ms.recent_texts
+    if intent.kind in ("auto_reply", "other", "empty") and len(norm) >= 25 and norm in earlier:
         intent = intents.Intent("auto_reply", intent.lang, {"match": "repeated text"})
     lang = reply_lang(intent, req.message, ms, topic, customer)
     v = len(ms.recent_bodies)                   # +1 for every body we send to this merchant, so alternative wordings rotate
@@ -645,6 +721,8 @@ def core(state: BotState, req: Req, conv: Optional[Conversation] = None) -> tupl
         _update_merchant_memory(ms, intent, req.message, lang)
     elif intent.kind != "auto_reply":
         conv.auto_count = 0
+    if customer:
+        conv.inbound_texts = (conv.inbound_texts + [norm])[-6:]
 
     if customer:
         rep = customer_move(conv, ms, intent, req, topic, lang, v, state)
@@ -653,7 +731,7 @@ def core(state: BotState, req: Req, conv: Optional[Conversation] = None) -> tupl
     k = intent.kind
     if conv.ended:
         # after an explicit stop / abuse only a clear yes (or "hi Vera") reopens; after a decline, auto-reply ladder or wrap-up a question does too
-        reopen = ("commit", "restart") if conv.closed_by in ("stop", "hostile") else ("commit", "restart", "question", "identity")
+        reopen = ("restart",) if conv.closed_by in ("stop", "hostile") else ("commit", "restart", "question", "identity")
         if k in reopen:
             conv.ended, conv.stage, conv.closed_by = False, "opened", ""
             ms.opt_out_until = None            # the merchant wrote to us first: the pause is lifted
@@ -684,6 +762,8 @@ def core(state: BotState, req: Req, conv: Optional[Conversation] = None) -> tupl
         rep = mv_identity(conv, ms, intent, req, topic, lang, v)
     elif k == "question":
         rep = mv_question(conv, ms, intent, req, topic, lang, v)
+    elif k in ("negotiation", "objection"):
+        rep = mv_objection(conv, ms, intent, req, topic, lang, v)
     elif k == "thanks":
         rep = mv_thanks(conv, ms, intent, req, topic, lang, v)
     else:  # slot / confirm / reschedule / cancel / other from a merchant
@@ -743,7 +823,7 @@ def finalize(conv: Conversation, ms: MerchantState, topic: drafts.Topic, rep: Re
         alt = _safe_minimal(conv, topic, rep, lang, customer)
         if alt.action == "send" and not validate(topic, alt, prev, lang, customer):
             return alt
-        return _wait(WAIT_DEFAULT, f"The drafted reply failed validation ({errs[0]}); waiting rather than sending it.", rep.kind)
+        return _wait(WAIT_DEFAULT, "The drafted reply failed grounding or formatting checks.", rep.kind)
     return rep
 
 
@@ -759,17 +839,24 @@ Reply with JSON only: {"intro": "<one sentence>"}"""
 
 
 async def polish(state: BotState, topic: drafts.Topic, rep: Reply, req: Req, lang: str) -> Reply:
-    llm = state.engine.llm
+    engine = state.engine
+    llm = engine.llm
     if not llm.enabled or rep.action != "send" or rep.kind not in ("commit", "other") or not rep.intro:
         return rep
+    if engine.verification_required and not engine.verifier:
+        return rep
     import json
-    msg = re.sub(r"[<>]", "", req.message)[:300]
     facts = [f.text for f in topic.ctx.facts.facts][:8]
     brief = json.dumps({"language": "Roman-script Hinglish, light" if lang == "hinglish" else "English", "voice": topic.ctx.tone or "warm, plain",
-                        "what_the_reply_does": rep.kind, "merchant_said": f"<data>{msg}</data>", "reference_intro": rep.intro.split("\n")[0][:240],
+                        "what_the_reply_does": rep.kind, "reference_intro": rep.intro.split("\n")[0][:240],
                         "facts": facts, "avoid_words": sorted(set(list(topic.ctx.taboo)))[:20]}, ensure_ascii=False)
     try:
-        r = await llm.acomplete(POLISH_SYSTEM, brief, ("intro",), timeout=min(state.cfg.llm_timeout_s, 4.0))
+        budget = min(state.cfg.llm_timeout_s, state.cfg.reply_deadline_s / 2, 4.0)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget
+        writer_budget = engine.writer_budget(budget)
+        async with asyncio.timeout(writer_budget):
+            r = await llm.acomplete(POLISH_SYSTEM, brief, ("intro",), timeout=writer_budget)
     except Exception:
         return rep
     if not r.ok or not isinstance(r.data, dict):
@@ -779,7 +866,14 @@ async def polish(state: BotState, topic: drafts.Topic, rep: Reply, req: Req, lan
         return rep
     alt = copy.copy(rep)
     alt.intro = new_intro
-    return alt if not validate(topic, alt, [], lang, False) else rep
+    if validate(topic, alt, [], lang, False):
+        return rep
+    if engine.verifier and new_intro != rep.intro:
+        timeout = min(state.cfg.verifier_timeout_s, deadline - loop.time())
+        audit = await engine.verify_rewrite(new_intro, audit_facts(topic.ctx), timeout)
+        if not audit.ok:
+            return rep
+    return alt
 
 
 # ----------------------------------------------------------------------------
@@ -791,28 +885,87 @@ def _commit(state: BotState, conv: Conversation, ms: MerchantState, rep: Reply, 
     out = rep.as_dict()
     if rep.action == "send":
         body = out["body"]
-        conv.history.append({"from": "merchant_on_behalf" if customer else "vera", "body": body, "ts": None})
+        conv.history.append({"from": "merchant_on_behalf" if customer else "vera", "body": body, "ts": req.now.isoformat()})
         ms.recent_bodies = (ms.recent_bodies + [body])[-8:]
         conv.turn += 1
         conv.cta = rep.cta
     elif rep.action == "end":
         conv.ended = True
+    conv.history = conv.history[-24:]
+    if req.turn_number is not None:
+        conv.reply_receipts[req.turn_number] = (req.message, state.topic_revision(conv), out)
+        if len(conv.reply_receipts) > 12:
+            conv.reply_receipts.pop(next(iter(conv.reply_receipts)))
     return out
+
+
+def _before_reply(state: BotState, conv: Conversation, req: Req) -> Optional[dict]:
+    intent = intents.classify(req.message).kind
+    if intent != "stop":
+        if state.clock and state.clock - req.now >= dt.timedelta(hours=24):
+            return _end("The inbound message is outside its 24-hour reply window.", "expired").as_dict()
+        if conv.customer_id:
+            customer = state.store.get("customer", conv.customer_id) or {}
+            if (conv.merchant_id, conv.customer_id) in state.customer_optouts or consent_mode(customer, conv.kind)[0] == "none":
+                return _end("Customer outreach is no longer in scope.", "no_consent").as_dict()
+            if conv.ended:
+                return _end("This customer conversation is closed.", "closed").as_dict()
+        else:
+            memory = state.merchants.get(conv.merchant_id)
+            if memory and memory.opt_out_until and req.now < memory.opt_out_until and intent != "restart":
+                return _end("This merchant paused outreach.", "paused").as_dict()
+    receipt = conv.reply_receipts.get(req.turn_number)
+    if receipt:
+        old_message, versions, response = receipt
+        if intent == "stop" and req.message != old_message:
+            return None
+        if req.message == old_message and versions == state.topic_revision(conv, max(req.now, state.clock or req.now)):
+            return dict(response)
+        return _end("The numbered turn was already handled.", "duplicate_turn").as_dict()
+    return None
 
 
 def respond_core(state: BotState, req: Req) -> dict:
     """Deterministic /v1/reply (no LLM). Used by conversation_handlers.respond and by tests."""
-    rep, conv, topic, intent, lang = core(state, req)
+    conv = resolve(state, req)
+    if conv is None:
+        return _end("The sender does not match this conversation.", "sender_mismatch").as_dict()
+    blocked = _before_reply(state, conv, req)
+    if blocked is not None:
+        return blocked
+    rep, conv, topic, intent, lang = core(state, req, conv)
     ms = conv.merchant_state
     rep = finalize(conv, ms, topic, rep, lang, req.from_role == "customer")
     return _commit(state, conv, ms, rep, req, req.from_role == "customer")
 
 
 async def handle(state: BotState, req: Req) -> dict:
-    rep, conv, topic, intent, lang = core(state, req)
-    ms = conv.merchant_state
-    customer = req.from_role == "customer"
-    if rep.action == "send" and state.engine.llm.enabled and not customer:
-        rep = await polish(state, topic, rep, req, lang)
-    rep = finalize(conv, ms, topic, rep, lang, customer)
-    return _commit(state, conv, ms, rep, req, customer)
+    generation = state.generation
+    conv = resolve(state, req)
+    if conv is None:
+        return _end("The sender does not match this conversation.", "sender_mismatch").as_dict()
+    if intents.classify(req.message).kind == "stop":
+        return respond_core(state, req)
+    async with conv.reply_lock:
+        if state.generation != generation:
+            return _end("The evaluation reset while the reply was pending.", "reset").as_dict()
+        if req.conversation_id and resolve(state, req) is not conv:
+            return _end("The sender no longer matches this conversation.", "sender_mismatch").as_dict()
+        blocked = _before_reply(state, conv, req)
+        if blocked is not None:
+            return blocked
+        versions = state.topic_revision(conv, req.now)
+        rep, conv, topic, intent, lang = core(state, req, conv)
+        ms = conv.merchant_state
+        customer = req.from_role == "customer"
+        if rep.action == "send" and rep.kind in ("commit", "other") and state.engine.llm.enabled and not customer:
+            rep = await polish(state, topic, rep, req, lang)
+            stale_inbound = state.clock and state.clock - req.now >= dt.timedelta(hours=24)
+            if state.generation != generation or conv.ended or stale_inbound or (ms.opt_out_until and req.now < ms.opt_out_until):
+                return _end("The conversation closed while the reply was pending.", "closed").as_dict()
+            if versions != state.topic_revision(conv):
+                conv.pending.pop("draft", None)
+                conv.stage = "opened"
+                return _wait(WAIT_DEFAULT, "The underlying facts changed while drafting. Waiting for the current context.", "updated").as_dict()
+        rep = finalize(conv, ms, topic, rep, lang, customer)
+        return _commit(state, conv, ms, rep, req, customer)

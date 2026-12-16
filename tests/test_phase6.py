@@ -108,7 +108,7 @@ def test_fenced_or_chatty_json_is_still_parsed_and_truncated_thinking_is_named()
 
 
 @pytest.mark.parametrize("status,code", [(401, "auth"), (403, "permission"), (404, "model_not_found"), (500, "http_500")])
-def test_http_errors_become_short_codes_never_exceptions(status, code):
+def test_http_errors_become_short_codes_never_exceptions(status, code, sleeps):
     r = mock_llm(lambda req: httpx.Response(status, text="boom")).complete("s", "u", timeout=30)
     assert not r.ok and r.error == code
 
@@ -157,12 +157,32 @@ def test_daily_quota_parks_the_primary_and_the_backup_answers(sleeps):
     assert not sleeps
 
 
-def test_a_server_error_on_the_primary_falls_over_to_the_backup():
+def test_a_server_error_on_the_primary_falls_over_to_the_backup(sleeps):
+    hosts = []
+
     def h(req):
+        hosts.append(req.url.host)
         return httpx.Response(503, text="x") if req.url.host == "primary.test" else ok_response("b")
 
     r = mock_llm(h, with_backup(oa_cfg())).complete("s", "u", timeout=30)
     assert r.ok and r.provider == "groq" and r.model == "openai/gpt-oss-120b"
+    assert hosts == ["primary.test", "primary.test", "backup.test"]            # one retry on the overloaded provider first
+
+
+def test_a_single_503_blip_is_retried_on_the_same_provider_and_succeeds(sleeps):
+    n = {"i": 0}
+
+    def h(req):
+        n["i"] += 1
+        return httpx.Response(503, text="overloaded") if n["i"] == 1 else ok_response("second try")
+
+    r = mock_llm(h, with_backup(oa_cfg())).complete("s", "u", timeout=30)
+    assert r.ok and r.provider == "gemini" and r.data == {"body": "second try"} and sleeps == [2.0]
+
+
+def test_no_503_retry_when_the_budget_is_nearly_gone(sleeps):
+    r = mock_llm(lambda req: httpx.Response(503, text="x")).complete("s", "u", timeout=3)
+    assert r.error == "http_503" and not sleeps
 
 
 def test_requests_per_minute_pacing_spaces_calls(sleeps):
@@ -228,7 +248,7 @@ def test_disk_cache_key_separates_candidates_and_never_stores_errors(tmp_path):
 
     def h(req):
         n["i"] += 1
-        return httpx.Response(500, text="x") if n["i"] == 1 else ok_response(f"v{n['i']}")
+        return httpx.Response(401, text="x") if n["i"] == 1 else ok_response(f"v{n['i']}")
 
     llm = mock_llm(h, oa_cfg(llm_cache_path=str(tmp_path / "c.jsonl")))
     assert not llm.complete("s", "u", extra_key="stake", timeout=30).ok                 # error: not cached
@@ -382,8 +402,12 @@ def test_the_template_competes_with_a_small_penalty_so_a_worse_rewrite_cannot_be
 
 # -- option replies (1 / 2) ------------------------------------------------------------
 def test_validator_allows_the_digits_1_and_2_only_when_the_message_offers_options(data):
+    from copy import deepcopy
     from bot import decide
-    d = decide(*_pair(data, "T03"))
+    cat, merchant, trigger, customer = deepcopy(_pair(data, "T03"))
+    customer["consent"]["scope"] = ["appointment_reminders"]
+    trigger["payload"] = {"appointment_iso": "2026-04-27T15:30:00+05:30"}
+    d = decide(cat, merchant, trigger, customer)
     assert d.plan.options and ("1" in d.body and "2" in d.body)
     assert not d.validation
 
@@ -400,7 +424,10 @@ def _body(data, tid):
 
 
 def test_a_lapsed_customer_is_told_it_has_been_a_while_but_never_for_how_long(data):
-    d = _body(data, "T14")                                           # customer_lapsed_soft, placeholder payload, state churned
+    from copy import deepcopy
+    cat, merchant, trigger, customer = deepcopy(_pair(data, "T14"))
+    customer["consent"]["scope"] = ["winback_offers"]
+    d = compose_full(cat, merchant, trigger, customer, use_llm=False)
     assert "it's been a while since your last visit on 1 apr" in d.body.lower()
     assert not any(w in d.body for w in ("months", "weeks", "days", "year"))
     assert d.plan.options == ["this week", "next week"] and "check-up" in d.body
@@ -409,11 +436,15 @@ def test_a_lapsed_customer_is_told_it_has_been_a_while_but_never_for_how_long(da
 def test_the_while_wording_is_not_used_for_a_trigger_that_does_not_say_lapsed(data):
     d = _body(data, "T08")                                           # chronic_refill_due on a dentist: mismatch
     assert "been a while" not in d.body and "medicine" not in d.body.lower()
-    assert d.plan.tick_skip == "medicine_trigger_on_non_pharmacy"
+    assert d.body == "" and "unrelated" in d.skip_reason
 
 
 def test_a_pharmacy_thank_you_names_the_last_visit_and_asks_for_a_medicine_name_or_strip_photo(data):
-    d = _body(data, "T15")
+    from copy import deepcopy
+    cat, merchant, trigger, customer = deepcopy(_pair(data, "T15"))
+    customer["consent"]["scope"] = ["winback_offers"]
+    customer["state"] = "lapsed_soft"
+    d = compose_full(cat, merchant, trigger, customer, use_llm=False)
     assert "12" in d.body and "1 Apr" in d.body and "strip" in d.body and "delivery" not in d.body.lower()
 
 
@@ -426,7 +457,9 @@ def test_a_performance_message_never_pivots_to_a_plan_renewal_when_a_performance
 def test_an_appointment_reminder_uses_the_categorys_own_word(data):
     import copy
     from bot import decide
-    cat, m, t, c = _pair(data, "T03")                                # a salon appointment_tomorrow
+    cat, m, t, c = copy.deepcopy(_pair(data, "T03"))
+    c["consent"]["scope"] = ["appointment_reminders"]
+    t["payload"] = {"appointment_iso": "2026-04-27T15:30:00+05:30"}
     assert "appointment" in decide(cat, m, t, c).body
     rest = next(x for x in data["merchants"].values() if x["category_slug"] == "restaurants")
     gym = next(x for x in data["merchants"].values() if x["category_slug"] == "gyms")

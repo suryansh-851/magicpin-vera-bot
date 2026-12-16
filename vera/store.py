@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 VALID_SCOPES = ("category", "merchant", "customer", "trigger")
+IDENTITY_FIELD = {"merchant": "merchant_id", "customer": "customer_id", "trigger": "id", "category": "slug"}
 
 
 @dataclass
@@ -38,17 +39,28 @@ class ContextStore:
             delivered_at: Optional[str] = None) -> tuple:
         """Returns ('ok', version) or ('stale', current_version)."""
         with self._lock:
+            requested_id = context_id
+            key = IDENTITY_FIELD[scope]
+            inner = payload.get(key)
+            context_id = self._alias.get((scope, context_id), context_id)
+            if (scope, context_id) not in self._data and isinstance(inner, str):
+                known = self._alias.get((scope, inner), inner)
+                if (scope, known) in self._data:
+                    context_id = known
             cur = self._data.get((scope, context_id))
             if cur is not None and cur.version >= version:
                 return "stale", cur.version
+            old = cur.payload.get(key) if cur is not None else None
+            if isinstance(old, str) and self._alias.get((scope, old)) == context_id:
+                self._alias.pop((scope, old))
             self._seq += 1
             # a single dict assignment = the atomic replace
             self._data[(scope, context_id)] = Entry(version, payload, self._seq, delivered_at, time.time())
             # the docs use the id inside the payload and the context_id interchangeably: accept both
-            key = {"merchant": "merchant_id", "customer": "customer_id", "trigger": "id", "category": "slug"}.get(scope)
-            inner = payload.get(key) if isinstance(payload, dict) and key else None
-            if isinstance(inner, str) and inner and inner != context_id:
-                self._alias[(scope, inner)] = context_id
+            if requested_id != context_id:
+                self._alias[(scope, requested_id)] = context_id
+            if isinstance(inner, str) and inner and inner != context_id and (scope, inner) not in self._data:
+                self._alias.setdefault((scope, inner), context_id)
             return "ok", version
 
     def clear(self) -> None:
@@ -61,27 +73,28 @@ class ContextStore:
         """exact id -> alias from a payload -> a unique stored id that starts with it (or the reverse)."""
         if not isinstance(context_id, str) or not context_id:
             return None
-        if (scope, context_id) in self._data:
-            return context_id
-        a = self._alias.get((scope, context_id))
-        if a and (scope, a) in self._data:
-            return a
-        if len(context_id) >= 5:
-            cands = [cid for (sc, cid) in self._data.keys()
-                     if sc == scope and (cid.startswith(context_id) or context_id.startswith(cid))]
-            if len(cands) == 1:
-                return cands[0]
+        with self._lock:
+            if (scope, context_id) in self._data:
+                return context_id
+            a = self._alias.get((scope, context_id))
+            if a and (scope, a) in self._data:
+                return a
+            if len(context_id) >= 5:
+                cands = [cid for (sc, cid) in self._data
+                         if sc == scope and (cid.startswith(context_id + "_") or context_id.startswith(cid + "_"))]
+                if len(cands) == 1:
+                    return cands[0]
         return None
 
     # -- reads ----------------------------------------------------------
     def get(self, scope: str, context_id: Any) -> Optional[dict]:
-        rid = self.resolve(scope, context_id)
-        e = self._data.get((scope, rid)) if rid else None
+        e = self.entry(scope, context_id)
         return e.payload if e else None
 
     def entry(self, scope: str, context_id: Any) -> Optional[Entry]:
-        rid = self.resolve(scope, context_id)
-        return self._data.get((scope, rid)) if rid else None
+        with self._lock:
+            rid = self.resolve(scope, context_id)
+            return self._data.get((scope, rid)) if rid else None
 
     def version(self, scope: str, context_id: Any) -> int:
         e = self.entry(scope, context_id)

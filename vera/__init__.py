@@ -1,2 +1,2 @@
 """Vera bot: decision engine + writer + validator for the magicpin AI Challenge."""
-COMPOSER_VERSION = "2026.1"
+COMPOSER_VERSION = "2026.6"

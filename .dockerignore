@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+.env.*
 *.log
 tests/
 tools/
@@ -13,6 +14,7 @@ examples/
 *.md
 judge_simulator.py
 submission.jsonl
+submission.sources.jsonl
 requirements-dev.txt
 pytest.ini
 Dockerfile

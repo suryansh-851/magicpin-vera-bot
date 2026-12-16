@@ -4,7 +4,7 @@ Plan = what the decision engine decided to say (before any wording).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import Optional
 
 from .evidence import active_offers
@@ -35,6 +35,10 @@ class Plan:
     lead_key: str = ""
     support_keys: list = field(default_factory=list)
     lead_numbers: list = field(default_factory=list)  # numbers the body must contain
+    protected_claims: list = field(default_factory=list)  # wording whose comparison, timing or terms must stay intact
+    action_subject: str = ""                           # topic promised in the ask, retained for the reply
+    action_channel: str = ""                           # how the customer is invited to follow up in the draft
+    intent_key: Optional[int] = None                   # same accepted conversation request across trigger kinds
     tick_skip: Optional[str] = None   # skip in /tick, offline compose still answers
     no_message: Optional[str] = None  # cannot send at all (no consent, no customer ...)
     mode: str = "normal"              # normal | light
@@ -53,10 +57,13 @@ class Ctx:
             return self._now
         d, days = parse_dt(as_str(self.payload.get("date"))), as_num(self.payload.get("days_until"))
         if d is not None and days is not None:
-            return d - timedelta(days=int(days))
+            try:
+                return d - timedelta(days=int(days))
+            except OverflowError:
+                pass
         hist = [parse_dt(as_str(as_dict(h).get("ts"))) for h in as_list(self.merchant.get("conversation_history"))]
         hist = [h for h in hist if h is not None]
-        return max(hist) if hist else None
+        return max(hist, key=lambda stamp: stamp.replace(tzinfo=stamp.tzinfo or timezone.utc), default=None)
 
     def __init__(self, category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None, now=None) -> None:
         self._now = now
@@ -120,7 +127,7 @@ class Ctx:
         return peer(self.category, key)
 
     def active_offers(self) -> list:
-        return active_offers(self.merchant)
+        return active_offers(self.merchant, self.ref_date)
 
     def aggregate(self) -> dict:
         return as_dict(self.merchant.get("customer_aggregate"))

@@ -1,4 +1,4 @@
-# Fly.io: `fly launch --no-deploy --copy-config` then `fly secrets set LLM_API_KEY=... LLM_MODEL=...` then `fly deploy`.
+# Deploy with --ha=false and supply writer credentials through Fly secrets.
 # Change `app` to a unique name. Keep exactly ONE machine: the bot holds its state in memory.
 app = "vera-bot-CHANGE-ME"
 primary_region = "bom"
@@ -15,7 +15,7 @@ primary_region = "bom"
   internal_port = 8080
   force_https = true
   auto_stop_machines = "off"      # always on: a stopped machine fails the judge's healthz
-  auto_start_machines = false
+  auto_start_machines = true
   min_machines_running = 1
 
   [[http_service.checks]]

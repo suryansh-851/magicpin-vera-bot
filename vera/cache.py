@@ -19,9 +19,10 @@ def make_key(model: str, parts: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def content_key(model: str, category: dict, merchant: dict, trigger: dict, customer: Optional[dict]) -> str:
+def content_key(model: str, category: dict, merchant: dict, trigger: dict, customer: Optional[dict],
+                reference: str = "") -> str:
     """Used by bot.compose() where no store versions exist: hash the actual content."""
-    return make_key(model, [category, merchant, trigger, customer])
+    return make_key(model, [category, merchant, trigger, customer, reference])
 
 
 class Cache:

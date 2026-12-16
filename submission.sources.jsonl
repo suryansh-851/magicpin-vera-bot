@@ -1,0 +1,30 @@
+{"test_id": "T01", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 14.8, "fallback": 14.8}, "validator_errors": []}
+{"test_id": "T02", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 14.4, "fallback": 14.4}, "validator_errors": []}
+{"test_id": "T03", "source": "fallback", "reason": "grader_preferred_template", "provider": "", "model": "", "candidates": {}, "validator_errors": []}
+{"test_id": "T04", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 11.67, "c1": 7.0, "c2": 7.0, "fallback": 7.0}, "validator_errors": []}
+{"test_id": "T05", "source": "fallback", "reason": "selector_preferred_fallback", "provider": "", "model": "", "candidates": {"c0": 17.0, "c1": 17.0, "c2": 17.0, "fallback": 18.0}, "validator_errors": []}
+{"test_id": "T06", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 15.6, "c1": 15.6, "c2": 16.0, "fallback": 16.0}, "validator_errors": []}
+{"test_id": "T07", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 7.0, "c1": 7.0, "fallback": 6.88}, "validator_errors": []}
+{"test_id": "T08", "source": "suppressed", "reason": "customer trigger is unrelated to this category", "provider": "", "model": "", "candidates": {}, "validator_errors": []}
+{"test_id": "T09", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 18.0, "c1": 18.0, "c2": 17.6, "fallback": 18.0}, "validator_errors": []}
+{"test_id": "T10", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 20.0, "c1": 20.0, "c2": 20.0, "fallback": 20.0}, "validator_errors": []}
+{"test_id": "T11", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 20.0, "c1": 20.0, "c2": 20.0, "fallback": 20.0}, "validator_errors": []}
+{"test_id": "T12", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 14.8, "fallback": 14.8}, "validator_errors": []}
+{"test_id": "T13", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 7.0, "c1": 7.0, "c2": 7.0, "fallback": 7.0}, "validator_errors": []}
+{"test_id": "T14", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 8.5, "c1": 8.5, "fallback": 8.5}, "validator_errors": []}
+{"test_id": "T15", "source": "suppressed", "reason": "the latest customer record is active", "provider": "", "model": "", "candidates": {}, "validator_errors": []}
+{"test_id": "T16", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 15.6, "c1": 18.0, "c2": 18.0, "fallback": 18.0}, "validator_errors": []}
+{"test_id": "T17", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 17.83, "c1": 17.83, "c2": 17.83, "fallback": 17.83}, "validator_errors": []}
+{"test_id": "T18", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 17.5, "c1": 17.5, "c2": 17.5, "fallback": 17.5}, "validator_errors": []}
+{"test_id": "T19", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 16.4, "c1": 12.5, "c2": 16.0, "fallback": 13.4}, "validator_errors": []}
+{"test_id": "T20", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 14.0, "c1": 14.0, "fallback": 14.0}, "validator_errors": []}
+{"test_id": "T21", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 18.8, "c1": 18.8, "c2": 19.6, "fallback": 19.6}, "validator_errors": []}
+{"test_id": "T22", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 13.6, "c1": 14.0, "c2": 14.0, "fallback": 14.0}, "validator_errors": []}
+{"test_id": "T23", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 17.87, "c1": 16.87, "c2": 16.87, "fallback": 16.87}, "validator_errors": []}
+{"test_id": "T24", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 18.33, "c1": 19.0, "c2": 19.0, "fallback": 18.33}, "validator_errors": []}
+{"test_id": "T25", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 18.4, "c1": 16.53, "c2": 16.53, "fallback": 12.67}, "validator_errors": []}
+{"test_id": "T26", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 20.0, "fallback": 20.0}, "validator_errors": []}
+{"test_id": "T27", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 18.17, "c1": 18.17, "c2": 18.17, "fallback": 18.17}, "validator_errors": []}
+{"test_id": "T28", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 7.0, "c1": 7.0, "c2": 7.0, "fallback": 6.94}, "validator_errors": []}
+{"test_id": "T29", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 7.5, "c1": 7.5, "c2": 7.5, "fallback": 7.5}, "validator_errors": []}
+{"test_id": "T30", "source": "llm", "reason": "", "provider": "gemini", "model": "gemini-3.5-flash-lite", "candidates": {"c0": 16.0, "c1": 15.94, "c2": 16.0, "fallback": 15.42}, "validator_errors": []}

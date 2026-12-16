@@ -1,6 +1,8 @@
 """All settings come from environment variables (see .env.example). Nothing secret is ever written to disk or logs."""
 from __future__ import annotations
 
+import json
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -28,15 +30,16 @@ def _load_dotenv(path: str) -> None:
 
 def _f(name: str, default: float) -> float:
     try:
-        return float(os.environ.get(name, default))
-    except (TypeError, ValueError):
+        value = float(os.environ.get(name, default))
+        return value if math.isfinite(value) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _i(name: str, default: int) -> int:
     try:
         return int(float(os.environ.get(name, default)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -47,11 +50,19 @@ def _b(name: str, default: bool) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _opportunity_weights() -> dict:
+    try:
+        values = json.loads(os.environ.get("VERA_OPPORTUNITY_WEIGHTS", "{}"))
+    except ValueError:
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
 @dataclass
 class Config:
     # --- LLM: primary provider (+ optional backup). Providers: gemini | groq | openai_compat | anthropic ---
     llm_provider: str = "anthropic"
-    llm_api_key: str = ""
+    llm_api_key: str = field(default="", repr=False)
     llm_model: str = ""                 # e.g. gemini-3.5-flash-lite (set in env; never hard-code a retired name)
     llm_base_url: str = ""              # OpenAI-compatible providers only (gemini / groq have built-in defaults)
     llm_temperature: Optional[float] = 0.0   # sent only to OpenAI-compatible providers; dropped once if the API rejects it
@@ -67,27 +78,32 @@ class Config:
     llm_candidates: int = 1             # candidates per message (offline tools use 3; the live server keeps 1)
     # backup provider, used when the primary is rate-limited / down
     backup_provider: str = ""
-    backup_api_key: str = ""
+    backup_api_key: str = field(default="", repr=False)
     backup_model: str = ""
     backup_base_url: str = ""
     backup_rpm: float = 0.0
     # persistent cache of LLM answers: offline tools only. The live server never writes it (nothing may survive teardown).
     llm_cache_path: str = ""
+    verifier_base_url: str = ""
+    verifier_model: str = ""
+    verifier_timeout_s: float = 2.5
     # --- server ---
     tick_deadline_s: float = 8.0        # hard deadline for /v1/tick (after it, fallback text is used)
     reply_deadline_s: float = 8.0
     precompose: bool = True             # compose in the background when a trigger arrives
+    replay_expired_fixtures: bool = False  # opt-in for the organizer's old wall-clock simulator fixtures
     cache_size: int = 4000
     max_actions: int = 20
     min_gap_minutes: float = 30.0       # min judge-minutes between two proactive messages to a merchant
     gap_bypass_urgency: int = 4
     max_unanswered: int = 3
-    max_body_bytes: int = 600_000
+    max_body_bytes: int = 500_000
+    opportunity_weights: dict = field(default_factory=dict)
     # --- identity (/v1/metadata) ---
     team_name: str = "Vera Bot"
     team_members: list = field(default_factory=list)
     contact_email: str = ""
-    bot_version: str = "0.3.0"
+    bot_version: str = "0.4.0"
     approach: str = ("hybrid: code decision engine + fact sheet -> LLM wording -> validator -> deterministic fallback")
 
     @property
@@ -151,7 +167,7 @@ def load() -> Config:
         llm_base_url=pr["base"],
         llm_temperature=None if temp_raw in ("", "none", "off") else _f("LLM_TEMPERATURE", 0.0),
         llm_effort=os.environ.get("LLM_EFFORT", "low"),
-        llm_timeout_s=_f("LLM_TIMEOUT_S", 6.0),
+        llm_timeout_s=min(25.0, max(0.5, _f("LLM_TIMEOUT_S", 6.0))),
         llm_max_retries=_i("LLM_MAX_RETRIES", 1),
         llm_concurrency=max(1, _i("LLM_CONCURRENCY", 8)),
         llm_max_tokens=_i("LLM_MAX_TOKENS", 3000),
@@ -163,15 +179,20 @@ def load() -> Config:
         backup_provider=bk["provider"], backup_api_key=bk["key"], backup_model=bk["model"],
         backup_base_url=bk["base"], backup_rpm=bk["rpm"],
         llm_cache_path=os.environ.get("LLM_CACHE_PATH", ""),
-        tick_deadline_s=_f("TICK_DEADLINE_S", 8.0),
-        reply_deadline_s=_f("REPLY_DEADLINE_S", 8.0),
+        verifier_base_url=os.environ.get("VERA_VERIFIER_BASE_URL", "").strip(),
+        verifier_model=os.environ.get("VERA_VERIFIER_MODEL", "").strip(),
+        verifier_timeout_s=min(8.0, max(0.2, _f("VERA_VERIFIER_TIMEOUT_S", 2.5))),
+        tick_deadline_s=min(8.0, max(0.5, _f("TICK_DEADLINE_S", 8.0))),
+        reply_deadline_s=min(25.0, max(0.5, _f("REPLY_DEADLINE_S", 8.0))),
         precompose=_b("PRECOMPOSE", True),
+        replay_expired_fixtures=_b("VERA_REPLAY_EXPIRED_FIXTURES", False),
         cache_size=_i("CACHE_SIZE", 4000),
         min_gap_minutes=_f("MIN_GAP_MINUTES", 30.0),
         gap_bypass_urgency=_i("GAP_BYPASS_URGENCY", 4),
         max_unanswered=_i("MAX_UNANSWERED", 3),
+        opportunity_weights=_opportunity_weights(),
         team_name=os.environ.get("TEAM_NAME", "Vera Bot"),
         team_members=members,
         contact_email=os.environ.get("CONTACT_EMAIL", ""),
-        bot_version=os.environ.get("BOT_VERSION", "0.3.0"),
+        bot_version=os.environ.get("BOT_VERSION", "0.4.0"),
     )

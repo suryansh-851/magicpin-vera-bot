@@ -6,6 +6,7 @@ variants, customer replies (slots, confirm, stop), "never repeat a body", wrap-u
 garbage input, prompt-injection text, and the optional LLM opening-line polish. No real LLM is ever called.
 """
 import datetime as dt
+import copy
 import json
 import re
 
@@ -57,6 +58,17 @@ def setup(data, kind, customer=False, slots=False, merchant=None, factory=make_c
             return client, st, acts[0]
     raise AssertionError(f"no sendable {kind} trigger in the data")
 
+
+def setup_appointment(data):
+    fixture = copy.deepcopy(data)
+    tid = candidates(fixture, "appointment_tomorrow", customer=True)[0]
+    trigger = fixture["triggers"][tid]
+    trigger["payload"] = {"appointment_iso": "2026-04-27T15:30:00+05:30"}
+    customer = fixture["customers"][trigger["customer_id"]]
+    customer["consent"]["scope"] = ["appointment_reminders"]
+    customer["preferences"]["reminder_opt_in"] = True
+    customer["identity"]["language_pref"] = "en"
+    return setup(fixture, "appointment_tomorrow", customer=True, merchant=trigger["merchant_id"])
 
 def reply(client, a, msg, turn=2, role="merchant", conv=None, merchant=True, customer=None, now="2026-04-26T10:42:00Z"):
     body = {"conversation_id": conv or a["conversation_id"], "from_role": role, "message": msg, "received_at": now, "turn_number": turn}
@@ -175,7 +187,7 @@ def test_example_2_6_hard_no_ends_pauses_30_days_and_stays_silent(data):
 def test_example_2_7_curveball_is_declined_politely_and_returns_to_the_original_ask(data):
     client, st, a = setup(data, "research_digest")
     r = reply(client, a, "Btw can you also help me with my GST filing this month?")
-    assert r["action"] == "send" and r["cta"] == "open_ended"
+    assert r["action"] == "send" and r["cta"] == a["cta"]
     assert "your CA" in r["body"] and "GST" in r["body"]
     assert r["body"].endswith(last_sentence_ask(a["body"]))                    # the original ask, word for word, is the last thing said
     assert "Coming back to" in r["body"]
@@ -432,7 +444,7 @@ def test_customer_picks_slot_two_and_we_confirm_exactly_that_slot_without_claimi
 def test_customer_hinglish_slot_pick_gets_hinglish_confirmation(data):
     client, st, a = setup(data, "recall_due", customer=True, slots=True)
     r = reply(client, a, "haan pehla wala theek hai", 2, role="customer")
-    assert re.search(r"hold kar lenge|milte hain", r["body"])
+    assert "note kar liya" in r["body"] and "hold kar sakti hai" in r["body"]
 
 
 def test_customer_yes_with_two_slots_asks_which_one_once(data):
@@ -454,13 +466,13 @@ def test_customer_stop_ends_and_is_never_messaged_again(data):
 
 
 def test_customer_reschedule_asks_for_a_day_and_time(data):
-    client, st, a = setup(data, "appointment_tomorrow", customer=True)
+    client, st, a = setup_appointment(data)
     r = reply(client, a, "can we reschedule?", 2, role="customer")
     assert r["action"] == "send" and r["cta"] == "open_ended" and "day and time" in r["body"]
 
 
 def test_customer_confirm_of_an_appointment_is_a_plain_thank_you(data):
-    client, st, a = setup(data, "appointment_tomorrow", customer=True)
+    client, st, a = setup_appointment(data)
     r = reply(client, a, "CONFIRM", 2, role="customer")
     assert r["action"] == "send" and "noted" in r["body"].lower() and "See you" in r["body"]
 
@@ -542,8 +554,8 @@ def test_llm_may_reword_only_the_opening_sentence(data):
     r = reply(client, a, "Ok let's do it, go ahead", 3)
     assert r["body"].startswith("Brilliant, let's get this moving.")
     assert "Reply CONFIRM" in r["body"] and "Here's" not in r["body"].split("\n")[0]
-    assert "<data>Ok let's do it" in seen["brief"]["merchant_said"]             # merchant text goes in as quoted data
-    assert set(seen["brief"]) == {"language", "voice", "what_the_reply_does", "merchant_said", "reference_intro", "facts", "avoid_words"}
+    assert "merchant_said" not in seen["brief"]                             # the polisher needs no raw inbound text
+    assert set(seen["brief"]) == {"language", "voice", "what_the_reply_does", "reference_intro", "facts", "avoid_words"}
 
 
 @pytest.mark.parametrize("bad", ["Great — do you want it?", "Sure, 77% more calls guaranteed.", "See www.example.com now.", "I've already sent it to your customers.", ""])

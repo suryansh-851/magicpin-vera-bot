@@ -39,17 +39,17 @@ def compose_full(category: dict, merchant: dict, trigger: dict, customer: Option
     require_llm=True -> raise LLMRequired instead of returning a fallback (offline tools use this).
     budget_s -> seconds the LLM may take for this message, including waiting out a 429 (offline tools pass a big one).
     """
-    d = decide(category, merchant, trigger, customer)
+    eng = engine or get_engine()
+    d = decide(category, merchant, trigger, customer, weights=eng.cfg.opportunity_weights)
     if not d.sendable:
         d.source, d.source_reason = "fallback", "nothing_to_send"
         return d
-    eng = engine or get_engine()
     if use_llm is False:
         d.source, d.source_reason = "fallback", "llm_not_requested"
         if require_llm:
             raise LLMRequired("llm_not_requested")
         return d
-    key = content_key(eng.model, category, merchant, trigger, customer)
+    key = content_key(eng.cache_identity, category, merchant, trigger, customer, d.body)
     fin = eng.compose_sync(d, key, budget_s=budget_s)
     if fin.body:
         d.body, d.source = fin.body, fin.source

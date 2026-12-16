@@ -11,11 +11,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import fallback, playbooks, validator
+from . import fallback, playbooks, selector, validator
+from .analysis import Analysis, analyze
 from .context import Ctx, Plan
-from .evidence import consent_mode, kind_fits
-from .kinds_merchant import bare_plan
-from .normalize import URL_ANY, as_dict, as_str, g, sanitize, stable_int
+from .grounding import Claim, links
+from .normalize import as_str, sanitize, stable_int
+from .opportunities import Opportunity, candidate_plans, generate, rank
 
 SEND_AS = {"merchant": "vera", "customer": "merchant_on_behalf"}
 
@@ -43,10 +44,17 @@ class Decision:
     provider: str = ""                      # provider + model that wrote an LLM body
     model: str = ""
     candidates: dict = field(default_factory=dict)   # candidate scores when several were generated
+    analysis: Optional[Analysis] = None
+    opportunities: list[dict] = field(default_factory=list)
+    opportunity_score: float = 0.0
+    next_action: str = "inform"
+    claims: tuple[Claim, ...] = ()
+    quality: dict[str, float] = field(default_factory=dict)
+    verified_candidates: int = 0
 
     @property
     def sendable(self) -> bool:
-        return not self.skip_reason and bool(self.body)
+        return not (self.skip_reason or self.validation) and bool(self.body)
 
 
 def _short_id(x: str, prefix: str) -> str:
@@ -59,7 +67,7 @@ def conversation_id(ctx: Ctx) -> str:
     if ctx.cid:
         parts.append(_short_id(ctx.cid, "c"))
     parts.append(re.sub(r"[^a-z0-9]+", "", ctx.kind.lower())[:24] or "trigger")
-    parts.append(format(stable_int(ctx.mid, ctx.cid, ctx.tid, ctx.kind) % 0xFFFFFF, "06x"))
+    parts.append(format(stable_int(ctx.mid, ctx.cid, ctx.tid, ctx.kind), "x"))
     return "_".join(parts)
 
 
@@ -93,24 +101,16 @@ def _rationale(ctx: Ctx, plan: Plan, pb: playbooks.Playbook, consent: str, reaso
     return re.sub(r"\s+", " ", " ".join(bits)).strip()
 
 
-def decide(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None, now=None) -> Decision:
+def decide(category: dict, merchant: dict, trigger: dict, customer: Optional[dict] = None, now=None, *,
+           weights: Optional[dict] = None, rank_opportunities: bool = True, compose_strategies: bool = False,
+           verify_claims: bool = True, quality_ranker: bool = True) -> Decision:
     ctx = Ctx(sanitize(category), sanitize(merchant), sanitize(trigger), sanitize(customer) if customer else None, now=now)
-    has_customer = bool(customer) or bool(ctx.cid)
+    has_customer = ctx.scope == "customer" or bool(ctx.cid)
     pb = playbooks.get(ctx.kind, has_customer)
-    who = pb.who
-    ctx.scope = "customer" if who == "customer" else "merchant"
-    ctx.cmode = "full"
-    consent, reason = "n/a", ""
-    skip: Optional[str] = None
-
-    if who == "customer":
-        if not ctx.customer:
-            skip = "customer-facing trigger but the customer record is not available"
-        else:
-            consent, reason = consent_mode(ctx.customer, ctx.kind)
-            ctx.cmode = consent
-            if consent == "none":
-                skip = f"no message: {reason}"
+    analysis = analyze(ctx, pb.who, pb.urgency)
+    who = ctx.scope = pb.who
+    consent, reason, skip = analysis.consent, analysis.consent_reason, analysis.stop_reason
+    ctx.cmode = "full" if consent == "n/a" else consent
     plan: Plan
     if skip:
         plan = Plan(angle=ctx.kind, no_message=skip, notes=[skip + "."])
@@ -119,25 +119,53 @@ def decide(category: dict, merchant: dict, trigger: dict, customer: Optional[dic
             plan = pb.planner(ctx)
         except Exception as e:  # the engine must never crash a tick
             try:
-                plan = bare_plan(ctx, f"fallback.{ctx.kind}") if who == "merchant" else playbooks.kc.plan_checkin(ctx, "Planner error, safe check-in used.")
-                plan.notes.append(f"(planner fell back after {type(e).__name__})")
+                plan = playbooks.GENERIC.planner(ctx) if who == "merchant" else Plan(no_message="customer trigger could not be verified")
+                plan.notes.append(f"Planner could not use this trigger ({type(e).__name__}).")
             except Exception:
                 plan = Plan(angle=ctx.kind, no_message="planner failed")
 
+    opportunities = rank(generate(ctx, plan, analysis, rank_opportunities), weights)
+    chosen, plan, body, errors, quality, count = _select_opening(opportunities, compose_strategies, verify_claims, quality_ranker)
+    ctx = chosen.ctx
     send_as = SEND_AS[who]
-    body = "" if plan.no_message else fallback.assemble(ctx, plan)
-    if body and URL_ANY.search(body):          # last line of defence: a URL can never leave the building
-        body = re.sub(r"\s{2,}", " ", URL_ANY.sub("", body)).strip()
-    cta = plan.cta or "open_ended"
-    urgency = int(as_str(ctx.trigger.get("urgency")) or pb.urgency) if as_str(ctx.trigger.get("urgency")).isdigit() else pb.urgency
+    if not body:
+        plan.cta = "none"
+    cta = (plan.cta or "open_ended") if body else "none"
     params = [ctx.sal if who == "merchant" else (ctx.customer_info()["name"] if ctx.customer else ctx.biz),
               plan.lead.strip()[:160], plan.ask.strip()[:160]]
-    d = Decision(ctx=ctx, plan=plan, playbook=pb, send_as=send_as, cta=cta, urgency=urgency,
-                 suppression_key=suppression_key(ctx), conversation_id=conversation_id(ctx),
-                 template_name=template_name(ctx.kind, who), template_params=params,
-                 rationale=_rationale(ctx, plan, pb, consent, reason), consent=consent, body=body,
-                 skip_reason=plan.no_message, tick_skip=plan.tick_skip)
-    if d.body:
-        res = validator.check(d.body, ctx, plan, cta, relax_length=bool(plan.draft))
-        d.validation = res.errors
-    return d
+    rationale = _rationale(ctx, plan, pb, consent, reason)
+    if errors:
+        rationale += " Suppressed because the planned wording failed validation."
+    return Decision(ctx=ctx, plan=plan, playbook=pb, send_as=send_as, cta=cta, urgency=analysis.urgency,
+                    suppression_key=suppression_key(ctx), conversation_id=conversation_id(ctx),
+                    template_name=template_name(ctx.kind, who), template_params=params, rationale=rationale,
+                    consent=consent, body=body, skip_reason=plan.no_message or ("no validated grounded message" if errors else None),
+                    tick_skip=plan.tick_skip, validation=errors, analysis=analysis,
+                    opportunities=[{"key": op.key, "action": op.action,
+                                    "evidence": tuple({"id": f.key, "source": f.source, "kind": f.kind}
+                                                      for f in op.ctx.facts.facts if f.key in op.evidence_keys),
+                                    "features": op.features, "score": op.score} for op in opportunities],
+                    opportunity_score=chosen.score,
+                    next_action=chosen.action if body else "suppress", claims=links(ctx, plan) if body else (),
+                    quality=quality, verified_candidates=count)
+
+
+def _select_opening(opportunities: list[Opportunity], strategies: bool, verify_claims: bool, use_quality: bool):
+    initial = opportunities[0]
+    if initial.plan.no_message:
+        return initial, initial.plan, "", [], {}, 0
+    first_errors = []
+    for op in opportunities:
+        valid = []
+        for plan in candidate_plans(op, strategies):
+            body = fallback.assemble(op.ctx, plan)
+            result = validator.check(body, op.ctx, plan, plan.cta, relax_length=bool(plan.draft), verify_claims=verify_claims)
+            if result.ok:
+                quality = selector.rubric_signals(body, op.plan.lead_numbers, ctx=op.ctx, plan=op.plan)
+                valid.append((plan, body, quality))
+            elif not first_errors:
+                first_errors = result.errors
+        if valid:
+            plan, body, quality = max(valid, key=lambda item: sum(item[2].values())) if use_quality else valid[0]
+            return op, plan, body, [], quality, len(valid)
+    return initial, initial.plan, "", first_errors, {}, 0

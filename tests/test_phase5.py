@@ -215,7 +215,7 @@ def test_2_3b_expired_trigger_is_not_sent(seed):
 
 def test_2_3c_a_tester_with_wall_clock_time_and_old_fixtures_still_gets_messages(seed):
     """judge_simulator.py pushes with delivered_at = wall clock and ticks with wall-clock `now`, on triggers that expire in April 2026."""
-    client, _ = make_client()
+    client, _ = make_client(replay_expired_fixtures=True)
     with client:
         warmup(client, seed)
         t = copy.deepcopy(seed["triggers"]["trg_001_research_digest_dentists"])

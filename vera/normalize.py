@@ -48,16 +48,17 @@ def as_str(x: Any) -> str:
 
 def as_num(x: Any) -> Optional[float]:
     """float or None. Booleans and junk strings are not numbers."""
+    import math
+
     if isinstance(x, bool) or x is None:
         return None
-    if isinstance(x, (int, float)):
-        return float(x)
     if isinstance(x, str):
-        try:
-            return float(x.replace(",", "").replace("%", "").strip())
-        except ValueError:
-            return None
-    return None
+        x = x.replace(",", "").replace("%", "").strip()
+    try:
+        number = float(x)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def stable_int(*parts: Any) -> int:
@@ -290,17 +291,13 @@ def slot_text(slot: Any) -> str:
     slot = as_dict(slot)
     label = as_str(slot.get("label"))
     iso = slot.get("iso")
-    if label:
-        m = _WD_RE.match(label)
-        if m and parse_dt(iso):
-            if m.group(1).lower() == weekday_name(iso).lower():
-                return label
-            return _WD_RE.sub("", label).strip()
-        return label
     if parse_dt(iso):
+        weekday = weekday_name(iso)
+        stated_weekday = _WD_RE.match(label)
+        prefix = f"{weekday} " if not label or (stated_weekday and stated_weekday.group(1).lower() == weekday.lower()) else ""
         t = time12(iso)
-        return f"{weekday_name(iso)} {dm(iso)}" + (f", {t}" if t else "")
-    return ""
+        return f"{prefix}{dm(iso)}" + (f", {t}" if t else "")
+    return label
 
 
 # ----------------------------------------------------------------------------
@@ -417,19 +414,25 @@ def number_tokens(text: str) -> list:
 URL_ANY = re.compile(r"(?:https?://|www\.)\S+|\b[a-z0-9-]+\.(?:com|in|co|org|net|io|me|app|link)\b(?:/\S*)?", re.I)
 INJECTION = re.compile(
     r"(ignore\s+(?:all|any|the|your|previous|prior|above)\b[^.\n]{0,40}(?:rules?|instructions?|prompts?)|system\s+prompt|"
-    r"you\s+are\s+now\b|disregard\b[^.\n]{0,30}(?:rules?|instructions?)|jailbreak|reveal\s+your\s+(?:prompt|instructions))", re.I)
+    r"you\s+are\s+now\b|disregard\b[^.\n]{0,30}(?:rules?|instructions?)|jailbreak|reveal\s+your\s+(?:prompt|instructions)|"
+    r"(?:^|[\n<])\s*(?:system|assistant|developer)\s*[:>]|<\|[^>]+\|>)", re.I)
+_PRIVATE_FIELDS = {"phone", "phone_number", "phone_redacted", "email", "email_address", "access_token", "api_key"}
 
 
 def sanitize(obj: Any) -> Any:
     """Return `obj` with URLs removed from every string and instruction-like strings dropped.
     The same object is returned when nothing needed changing (no copy cost on clean data)."""
     if isinstance(obj, str):
+        obj = re.sub(r"[\ud800-\udfff\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", obj)
         if INJECTION.search(obj):
             return ""
         return URL_ANY.sub("", obj) if URL_ANY.search(obj) else obj
     if isinstance(obj, dict):
         out, changed = {}, False
         for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in _PRIVATE_FIELDS:
+                changed = True
+                continue
             nv = sanitize(v)
             changed = changed or (nv is not v)
             out[k] = nv

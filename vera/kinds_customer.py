@@ -7,6 +7,7 @@ means: short, non-clinical, no 'due/overdue' language, always an easy opt-out.
 from __future__ import annotations
 
 import re
+from datetime import timedelta, timezone
 from typing import Optional
 
 from .context import Ctx, Plan
@@ -217,7 +218,15 @@ def _slot_pref_line(ctx: Ctx, slots: list) -> str:
 
 
 def slot_ask(ctx: Ctx, slots: list) -> tuple:
-    texts = [slot_text(s) for s in slots if slot_text(s)]
+    texts = []
+    for slot in slots:
+        when = parse_dt(as_str(as_dict(slot).get("iso")))
+        now = ctx._now
+        if when and now and when.replace(tzinfo=when.tzinfo or timezone.utc) <= now.replace(tzinfo=now.tzinfo or timezone.utc):
+            continue
+        label = slot_text(slot) if when or not now else ""
+        if label and label not in texts:
+            texts.append(label)
     if len(texts) >= 2:
         a, b = texts[0], texts[1]
         for i, t in enumerate(texts[:2], 1):
@@ -294,18 +303,40 @@ def plan_appointment(ctx: Ctx) -> Plan:
     r = recipient(ctx)
     iso = as_str(pl.get("appointment_iso") or pl.get("appointment_time") or pl.get("time") or pl.get("slot_iso"))
     svc = as_str(pl.get("service") or pl.get("service_name"))
-    t = time12(iso) if parse_dt(iso) else ""
-    p = Plan(angle="appointment_tomorrow", lever="single binary commitment", evidence="confirmed" if (t or svc) else "unverifiable")
+    booking = parse_dt(iso)
+    if not booking:
+        # The trigger kind itself says the booking is tomorrow, but the payload has no date or time, so say only that.
+        p = Plan(angle="appointment_tomorrow", lever="single binary commitment", evidence="weak")
+        p.greeting = greeting(ctx, r)
+        fact(ctx, "appt_tomorrow", "The customer has an appointment tomorrow.", "trigger.kind")
+        p.lead_key = "appt_tomorrow"
+        noun = {"restaurants": "table booking", "gyms": "booking"}.get(ctx.slug, "appointment")
+        poss_hi = "aapka appointment" if noun == "appointment" else f"aapki {noun}"
+        lead = ctx.T(f"this is a reminder that your {noun} with us is tomorrow.",
+                     f"yaad dilana tha ki kal {poss_hi} hai.",
+                     f"yaad dilana tha ki kal {poss_hi} hai.")
+        ask = ctx.T("Reply 1 to confirm, or 2 if you need a different time.",
+                    "Confirm karne ke liye 1 likhiye, ya time badalna ho to 2 likhiye.",
+                    "Confirm karne ke liye 1 likh dijiye, ya time badalna ho to 2 likh dijiye.")
+        p.options, p.option_kind = ["confirm", "reschedule"], "appt"
+        p.notes.append("The payload has no appointment date or time, so the reminder says only that it is tomorrow, as the trigger kind states.")
+        return finish(ctx, p, lead, [], ask, "binary_confirm_cancel")
+    if ctx._now:
+        local_now = ctx._now.astimezone(booking.tzinfo) if booking.tzinfo else ctx._now
+        if booking.date() != local_now.date() + timedelta(days=1):
+            return Plan(angle="appointment_tomorrow", evidence="contradicted", no_message="appointment is not tomorrow")
+    t = time12(iso)
+    p = Plan(angle="appointment_tomorrow", lever="single binary commitment", evidence="confirmed")
     p.greeting = greeting(ctx, r)
     when = f" at {t}" if t else ""
     what = f" for {svc}" if svc else ""
     if t:
         fact(ctx, "appt_time", f"The appointment is at {t}.", "trigger.payload")
         p.lead_numbers = [t.rstrip("apm").split(":")[0]]
+    fact(ctx, "appt_date", f"The appointment is on {dmy(iso)}.", "trigger.payload.appointment_iso")
     if svc:
         fact(ctx, "appt_service", f"The appointment is for {svc}.", "trigger.payload")
-    fact(ctx, "appt_tomorrow", "The customer has an appointment tomorrow.", "trigger.kind")
-    p.lead_key = "appt_tomorrow"
+    p.lead_key = "appt_date"
     place = {"dentists": "clinic", "salons": "salon", "gyms": "gym", "pharmacies": "pharmacy", "restaurants": "restaurant"}.get(ctx.slug, "")
     loc = ctx.locality
     where_en = f" at our {loc} {place}" if (loc and place) else ""
@@ -314,15 +345,14 @@ def plan_appointment(ctx: Ctx) -> Plan:
         fact(ctx, "appt_place", f"The business is in {loc}.", "merchant.identity.locality")
     noun = {"restaurants": "table booking", "gyms": "booking"}.get(ctx.slug, "appointment")      # the word this category uses
     poss_hi = "aapka appointment" if noun == "appointment" else f"aapki {noun}"
-    lead = ctx.T(f"just a reminder that you have a {noun} with us tomorrow{when}{what}{where_en}." if noun != "appointment"
-                 else f"just a reminder that you have an appointment with us tomorrow{when}{what}{where_en}.",
-                 f"yaad dilana tha ki kal{where_hi} {poss_hi} hai{when}{what}.",
-                 f"yaad dilana tha ki kal{where_hi} {poss_hi} hai{when}{what}.")
+    lead = ctx.T(f"your {noun} is on {dm(iso)}{when}{what}{where_en}.",
+                 f"{dm(iso)} ko{where_hi} {poss_hi} hai{when}{what}.",
+                 f"{dm(iso)} ko{where_hi} {poss_hi} hai{when}{what}.")
     ask = ctx.T("Reply 1 to confirm, or 2 if you need a different time.",
                 "Confirm karne ke liye 1 likhiye, ya time badalna ho to 2 likhiye.",
                 "Confirm karne ke liye 1 likh dijiye, ya time badalna ho to 2 likh dijiye.")
     p.options, p.option_kind = ["confirm", "reschedule"], "appt"
-    p.notes.append("Appointment reminder. The payload had no time or service, so none is stated; the only claims are 'tomorrow' and the business's own locality. The reply is one digit: 1 confirm, 2 change the time." if not (t or svc) else "Appointment reminder with the time/service from the payload; one-digit reply (1 confirm, 2 change the time).")
+    p.notes.append("Appointment date and time come from the booking. Reply 1 to confirm or 2 to request a change.")
     return finish(ctx, p, lead, [], ask, "binary_confirm_cancel")
 
 
@@ -350,7 +380,7 @@ def plan_refill(ctx: Ctx) -> Plan:
     mols = [as_str(m) for m in as_list(pl.get("molecule_list")) if as_str(m)]
     runs, last = as_str(pl.get("stock_runs_out_iso")), as_str(pl.get("last_refill"))
     if not mols:
-        return plan_checkin(ctx, "Refill trigger without a medicine list: sent a light check-in instead of naming any medicine.", adapted=True)
+        return Plan(angle="chronic_refill_due", evidence="unverifiable", no_message="refill details are missing")
     sub = subject_label(ctx, r)
     p = Plan(angle="chronic_refill_due", lever="specificity + effort externalisation + respect (family-addressed)", evidence="confirmed")
     p.greeting = greeting(ctx, r)
@@ -394,47 +424,37 @@ def plan_refill(ctx: Ctx) -> Plan:
 def plan_lapsed(ctx: Ctx) -> Plan:
     pl = ctx.payload
     days = as_num(pl.get("days_since_last_visit"))
-    focus = human_label(pl.get("previous_focus"))
-    months = as_num(pl.get("previous_membership_months"))
-    if days is None and not focus:
+    if as_str(g(ctx.customer, "state")).lower() == "active":
+        return Plan(angle=ctx.kind, evidence="contradicted", no_message="the latest customer record is active")
+    if days is None:
         return plan_checkin(ctx, f"{ctx.kind} with a placeholder payload: asserting how long ago or why would be a guess, so only the last visit date from the record is used.")
     r = recipient(ctx)
     p = Plan(angle=ctx.kind, lever="warmth (no shame) + single easy yes", evidence="confirmed")
     p.greeting = greeting(ctx, r)
-    if days is not None:
-        weeks = int(round(days / 7))
-        fact(ctx, "days_since", f"{units(days, 'day')} since the last visit.", "trigger.payload.days_since_last_visit")
-        fact(ctx, "weeks", f"{count(days)} days is about {weeks} weeks ({count(days)} / 7).", "arithmetic", True)
-        when_en = f"about {weeks} weeks" if weeks >= 2 else units(days, "day")
-        when_hi = f"lagbhag {weeks} hafte" if weeks >= 2 else f"{count(days)} din"
-        p.lead_key = "days_since"
-        p.lead_numbers = [str(weeks)] if weeks >= 2 else [count(days)]
-        lead = ctx.T(f"it's been {when_en} since your last visit, and there's no pressure at all.",
-                     f"aapko aaye {when_hi} ho gaye — koi dabav nahi, jab theek lage.",
-                     f"aapko aaye {when_hi} ho gaye — no pressure, jab theek lage.")
-    else:
-        lead = ctx.T("it's been a while since your last visit, and there's no pressure at all.", "kaafi samay ho gaya — koi dabav nahi.", "kaafi time ho gaya — no pressure.")
+    weeks = int(round(days / 7))
+    fact(ctx, "days_since", f"{units(days, 'day')} since the last visit.", "trigger.payload.days_since_last_visit")
+    fact(ctx, "weeks", f"{count(days)} days is about {weeks} weeks ({count(days)} / 7).", "arithmetic", True)
+    when_en = f"about {weeks} weeks" if weeks >= 2 else units(days, "day")
+    when_hi = f"lagbhag {weeks} hafte" if weeks >= 2 else f"{count(days)} din"
+    p.lead_key = "days_since"
+    p.lead_numbers = [str(weeks)] if weeks >= 2 else [count(days)]
+    lead = ctx.T(f"it's been {when_en} since your last visit.",
+                 f"aapko aaye {when_hi} ho gaye.",
+                 f"aapki last visit ko {when_hi} ho gaye.")
     sup = []
-    if focus or months:
-        bits = []
-        if months:
-            fact(ctx, "membership", f"The customer was a member for {count(months)} months.", "trigger.payload.previous_membership_months")
-        if focus:
-            fact(ctx, "focus", f"Previous goal: {focus}.", "trigger.payload.previous_focus")
-        sup.append(ctx.T(f"You trained with us for {count(months)} months" + (f" toward your {focus} goal" if focus else "") + "." if months
-                         else f"You were working toward your {focus} goal with us.",
-                         f"Aapne {count(months)} mahine hamare saath train kiya" + (f" ({focus} goal ke liye)" if focus else "") + "." if months
-                         else f"Aap hamare saath {focus} goal pe kaam kar rahe the.",
-                         f"Aapne {count(months)} months hamare saath train kiya" + (f" ({focus} goal ke liye)" if focus else "") + "." if months
-                         else f"Aap hamare saath {focus} goal pe kaam kar rahe the."))
     offs = customer_offers(ctx, ctx.kind)
     if offs:
         t = offs[0][0]
         fact(ctx, "live_offer", f"Active offer: {t}.", "merchant.offers")
         sup.append(ctx.T(f"Our {t} offer is on, if you'd like to ease back in.", f"Hamara {t} offer abhi chal raha hai, wapas shuru karna ho to.",
                          f"Hamara {t} offer abhi on hai, wapas shuru karna ho to."))
-    ask = ctx.T("Reply YES and we'll hold a spot for you.", "YES likhiye, hum aapke liye ek spot hold kar denge.", "YES likh dijiye, hum aapke liye ek spot hold kar denge.")
-    p.notes.append("Lapsed-customer win-back from the payload: days since the visit and the earlier goal are the payload's own; the offer is the merchant's active offer.")
+    if "weekday" in as_str(g(ctx.customer, "preferences", "preferred_slots")) and "evening" in as_str(g(ctx.customer, "preferences", "preferred_slots")):
+        fact(ctx, "preferred_time", "The customer prefers weekday evenings.", "customer.preferences.preferred_slots")
+        ask = ctx.T("Reply YES if you'd like to see weekday evening times.", "Weekday shaam ke times chahiye to YES likhiye.",
+                     "Weekday evening times chahiye to YES likh dijiye.")
+    else:
+        ask = ctx.T("Reply YES if you'd like to see available times.", "Available times chahiye to YES likhiye.", "Times chahiye to YES likh dijiye.")
+    p.notes.append("Use the real time since the last visit and the merchant's active offer. Ask if the customer wants times that fit their recorded preference.")
     return finish(ctx, p, lead, sup[:2], ask, "binary_yes_no")
 
 
@@ -485,6 +505,22 @@ def plan_wedding(ctx: Ctx) -> Plan:
     r = recipient(ctx)
     wd, days, trial = as_str(pl.get("wedding_date")), as_num(pl.get("days_to_wedding")), as_str(pl.get("trial_completed"))
     nxt = human_label(pl.get("next_step_window_open"))
+    if not nxt:
+        date = wd if parse_dt(wd) else as_str(g(ctx.customer, "preferences", "wedding_date"))
+        wedding = parse_dt(date)
+        if not wedding or (ctx.ref_date and wedding.date() < ctx.ref_date.date()):
+            return Plan(angle="wedding_package_followup", evidence="unverifiable", no_message="no upcoming wedding date on record")
+        p = Plan(angle="wedding_package_followup", evidence="confirmed", lead_key="wedding", lead_numbers=[str(wedding.day)],
+                 lever="specific event + one optional next step")
+        p.greeting = greeting(ctx, r)
+        source = "trigger.payload.wedding_date" if date == wd else "customer.preferences.wedding_date"
+        fact(ctx, "wedding", f"The wedding is on {dmy(date)}.", source)
+        lead = ctx.T(f"your wedding date is {dm(date)}.", f"aapki shaadi {dm(date)} ko hai.", f"aapki shaadi {dm(date)} ko hai.")
+        ask = ctx.T("Reply YES if you'd like to discuss bridal appointment times.",
+                    "Bridal appointment ke times poochne ke liye YES likhiye.",
+                    "Bridal appointment times chahiye toh YES likhiye.")
+        p.notes.append("The recorded wedding date supports an optional appointment discussion.")
+        return finish(ctx, p, lead, [], ask, "binary_yes_no")
     p = Plan(angle="wedding_package_followup", lever="specificity (days to the wedding) + effort externalisation", evidence="confirmed")
     p.greeting = f"Hi {r['to']}, {ctx.owner or ctx.biz} from {ctx.biz} here." if r["to"] and ctx.owner and ctx.lang == "en" else greeting(ctx, r)
     if parse_dt(wd):

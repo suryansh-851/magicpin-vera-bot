@@ -12,7 +12,7 @@ from typing import Optional
 
 from .context import Ctx
 from .evidence import catalog_entry, offer_price, perf, text_has_foreign_city, trend_applies
-from .normalize import (as_dict, as_list, as_num, as_str, count, g, human_label, inr, pct, pct1, stable_int, units)
+from .normalize import (as_dict, as_list, as_num, as_str, count, g, human_label, inr, parse_dt, pct, pct1, units)
 
 _STOP = set("the a an and or of for to in on at with your you our is are was were be this that these those from by as it its "
             "into per all any more most new now over than then about after before while which who what when how not".split())
@@ -29,6 +29,7 @@ class Lever:
     why: str = ""
     lead_numbers: list = field(default_factory=list)
     suggest: str = ""   # catalog offer proposed (labelled as a suggestion, never as the merchant's offer)
+    subject: str = ""   # a verified service, search topic or review theme
 
 
 # ----------------------------------------------------------------------------
@@ -42,8 +43,8 @@ def _tokens(text: str) -> set:
 
 def merchant_profile_tokens(ctx: Ctx) -> set:
     bits = [ctx.biz] + ctx.signals()
-    for o in as_list(ctx.merchant.get("offers")):
-        bits.append(as_str(as_dict(o).get("title")))
+    for offer in ctx.active_offers():
+        bits.append(as_str(offer.get("title")))
     for t in as_list(ctx.merchant.get("review_themes")):
         t = as_dict(t)
         bits += [as_str(t.get("theme")), as_str(t.get("common_quote"))]
@@ -81,13 +82,15 @@ def beat_months(month_range: str) -> set:
 def resolve_trigger_item(ctx: Ctx) -> Optional[dict]:
     """top_item_id | alert_id | digest_item_id (look up) | inline top_item."""
     p = ctx.payload
-    inline = p.get("top_item") or p.get("item")
-    if isinstance(inline, dict) and (inline.get("title") or inline.get("summary")):
-        return inline
     for k in ("top_item_id", "alert_id", "digest_item_id", "item_id"):
         it = find_digest_item(ctx, as_str(p.get(k)))
         if it:
             return it
+    inline = p.get("top_item") or p.get("item")
+    if isinstance(inline, dict):
+        updated = find_digest_item(ctx, as_str(inline.get("id")))
+        if updated or as_str(inline.get("title")):
+            return updated or inline
     return None
 
 
@@ -98,8 +101,17 @@ def best_digest(ctx: Ctx, prefer_kinds: tuple = ()) -> Optional[dict]:
         text = " ".join(as_str(d.get(k)) for k in ("title", "summary", "actionable", "patient_segment"))
         s = 2.0 * len(_tokens(text.replace("_", " ")) & prof)
         kind = as_str(d.get("kind"))
+        if not as_str(d.get("title")) or (prefer_kinds and kind not in prefer_kinds):
+            continue
         if kind in prefer_kinds:
             s += 6 - prefer_kinds.index(kind)
+        date = parse_dt(as_str(d.get("published_at") or d.get("date")))
+        if date and ctx.ref_date:
+            age = (ctx.ref_date.date() - date.date()).days
+            if kind == "cde" and age > 0:
+                continue
+            if 0 <= age <= 14:
+                s += 3
         if text_has_foreign_city(text + " " + as_str(d.get("source")), ctx.merchant):
             s -= 4
         if kind in ("alert", "compliance") and not prefer_kinds:
@@ -125,13 +137,14 @@ def first_sentence(text: str, limit: int = 170) -> str:
 def suggest_offer(ctx: Ctx, exclude_percent: bool = True, theme: str = "") -> Optional[dict]:
     """A catalog offer to PROPOSE (never the merchant's own). A real match with this merchant (its name, offers, review
     themes) or with the gap being discussed (`theme`) beats the generic type score, so a pizza place is not offered a thali."""
-    active = {as_str(o.get("title")).lower() for o in ctx.active_offers()}
+    existing = {as_str(as_dict(o).get("title")).lower() for o in as_list(ctx.merchant.get("offers"))}
     prof = merchant_profile_tokens(ctx)
+    requested = _tokens(theme)
     cands = []
     for i, e in enumerate(as_list(ctx.category.get("offer_catalog"))):
         e = as_dict(e)
         title = as_str(e.get("title"))
-        if not title or title.lower() in active:
+        if not title or title.lower() in existing:
             continue
         if as_str(e.get("audience")) not in ("new_user", "all", ""):
             continue
@@ -140,19 +153,17 @@ def suggest_offer(ctx: Ctx, exclude_percent: bool = True, theme: str = "") -> Op
             continue
         s = {"service_at_price": 3, "free_service": 2, "free_trial": 2, "bogo": 2, "free_addon": 1}.get(typ, 0)
         overlap = len(_tokens(title) & prof)
-        s += 2 * overlap
-        if theme and theme.lower() in title.lower():
-            s += 20
+        topical = len(_tokens(title) & requested)
+        if requested and not topical:
+            continue
+        if not (requested or overlap):
+            continue
+        s += 2 * overlap + 20 * topical
         cands.append((s, overlap, -i, e))
     if not cands:
         return None
-    if theme and any(c[0] >= 20 for c in cands):
-        cands = [c for c in cands if c[0] >= 20]
-    elif any(c[1] > 0 for c in cands):
-        cands = [c for c in cands if c[1] > 0]         # a real match with this merchant is decisive
     cands.sort(key=lambda x: (x[0], x[2]), reverse=True)
-    top = [c for c in cands if c[0] >= cands[0][0] - 1][:2]
-    return top[stable_int(ctx.seed, "offer") % len(top)][3]
+    return cands[0][3]
 
 
 # ----------------------------------------------------------------------------
@@ -160,13 +171,17 @@ def suggest_offer(ctx: Ctx, exclude_percent: bool = True, theme: str = "") -> Op
 # ----------------------------------------------------------------------------
 
 
-def compute_levers(ctx: Ctx, include_plan: bool = False) -> list:
-    pf = perf(ctx.merchant)
+def compute_levers(ctx: Ctx, include_plan: bool = False, *, performance: dict | None = None,
+                   benchmarks: dict | None = None) -> list:
+    pf = performance if performance is not None else perf(ctx.merchant)
     noun = ctx.noun
     L: list = []
     P = "merchant.performance."
 
-    calls_peer, views_peer, ctr_peer = ctx.peer("avg_calls_30d"), ctx.peer("avg_views_30d"), ctx.peer("avg_ctr")
+    lookup = benchmarks.get if benchmarks is not None else ctx.peer
+    calls_peer, views_peer, ctr_peer = lookup("avg_calls_30d"), lookup("avg_views_30d"), lookup("avg_ctr")
+    if pf["window"] not in (None, 30):
+        calls_peer = views_peer = ctr_peer = None
     v7, c7 = pf["v7"], pf["c7"]
 
     # 1. views up, calls down  (people look but do not call)
@@ -228,7 +243,7 @@ def compute_levers(ctx: Ctx, include_plan: bool = False) -> list:
             ask_key="post_draft", why="CTR below peer average", lead_numbers=[pct1(pf["ctr"]).rstrip('%'), pct1(ctr_peer).rstrip('%')]))
 
     # 4. no active offer (with a catalog suggestion)
-    if not ctx.active_offers():
+    if isinstance(ctx.merchant.get("offers"), list) and not ctx.active_offers():
         s = suggest_offer(ctx)
         sug = as_str(s.get("title")) if s else ""
         L.append(Lever(
@@ -259,17 +274,15 @@ def compute_levers(ctx: Ctx, include_plan: bool = False) -> list:
 
     # 7. lapsed customers
     agg = ctx.aggregate()
-    total = as_num(agg.get("total_unique_ytd"))
     for k, v in agg.items():
         m = re.match(r"^lapsed_(\d+)d_plus$", k)
         n = as_num(v)
         if m and n:
-            tot = f" of your {count(total)}" if total and total >= n else ""
             L.append(Lever(
                 "lapsed_customers", 7,
-                f"{count(n)}{tot} {ctx.cust_noun} this year haven't been back in {m.group(1)}+ days.",
-                facts=[(f"lapsed_{m.group(1)}", f"{count(n)} {ctx.cust_noun} have not returned in {m.group(1)}+ days.", f"merchant.customer_aggregate.{k}")]
-                      + ([("total_ytd", f"{count(total)} unique {ctx.cust_noun} this year.", "merchant.customer_aggregate.total_unique_ytd")] if total else []),
+                f"{count(n)} {ctx.cust_noun} haven't been back in {m.group(1)}+ days.",
+                facts=[(f"lapsed_{m.group(1)}", f"{count(n)} {ctx.cust_noun} have not returned in {m.group(1)}+ days.",
+                        f"merchant.customer_aggregate.{k}")],
                 ask_key="winback_note", why="large lapsed base",
                 lead_numbers=[count(n)]))
             break
@@ -320,7 +333,7 @@ def compute_levers(ctx: Ctx, include_plan: bool = False) -> list:
             tr = as_dict(tr)
             q = as_str(tr.get("query"))
             d = as_num(tr.get("delta_yoy"))
-            if "deliver" in q.lower() and d and trend_applies(q, ctx.merchant):
+            if "deliver" in q.lower() and d is not None and d >= .15 and trend_applies(q, ctx.merchant):
                 L.append(Lever(
                     "delivery_gap", 8,
                     f"'{q}' searches are up {pct(d)} year on year, and your listing has no delivery set up.",
@@ -344,7 +357,8 @@ def compute_levers(ctx: Ctx, include_plan: bool = False) -> list:
         q, d = as_str(best_tr.get("query")), as_num(best_tr.get("delta_yoy"))
         L.append(Lever("trend", 5, f"'{q}' searches are up {pct(d)} year on year.",
                        facts=[("trend", f"Searches for '{q}' are up {pct(d)} year on year.", "category.trend_signals")],
-                       ask_key="trend_post", why="rising search trend", lead_numbers=[pct(d).rstrip('%')]))
+                       ask_key="trend_post", why="rising search trend", lead_numbers=[pct(d).rstrip('%')],
+                       subject=re.sub(r"\s+near me$", "", q, flags=re.I)))
 
     if include_plan and as_str(g(ctx.merchant, "subscription", "status")).lower() == "expired":
         d = as_num(g(ctx.merchant, "subscription", "days_since_expiry"))
@@ -368,18 +382,18 @@ def strengths(ctx: Ctx) -> list:
             q = as_str(t.get("common_quote"))
             lab = human_label(t.get("theme"))
             out.append((10 + n / 100, "pos_theme",
-                        f"{units(n, 'review')} this month praise {lab}" + (f" (\"{q}\")" if q else ""),
+                        f"{units(n, 'review')} in the past 30 days praise {lab}" + (f" (\"{q}\")" if q else ""),
                         ("strength_theme", f"{units(n, 'review')} in 30 days praise {lab}." + (f" Quote: \"{q}\"." if q else ""), "merchant.review_themes"),
                         [count(n)]))
     for label, mine, theirs, key, src in (
         ("views", pf["views"], ctx.peer("avg_views_30d"), "views", "avg_views_30d"),
         ("calls", pf["calls"], ctx.peer("avg_calls_30d"), "calls", "avg_calls_30d"),
     ):
-        if mine and theirs and mine >= 1.2 * theirs:
+        if pf["window"] in (None, 30) and mine and theirs and mine >= 1.2 * theirs:
             out.append((8, f"{label}_above", f"{count(mine)} {label} in 30 days against a {noun} average of {count(theirs)}",
                         (f"strength_{label}", f"{count(mine)} {label} in 30 days vs a peer average of {count(theirs)}.", f"merchant.performance.{key} vs category.peer_stats.{src}"),
                         [count(mine), count(theirs)]))
-    if pf["ctr"] and ctx.peer("avg_ctr") and pf["ctr"] >= 1.15 * ctx.peer("avg_ctr"):
+    if pf["window"] in (None, 30) and pf["ctr"] and ctx.peer("avg_ctr") and pf["ctr"] >= 1.15 * ctx.peer("avg_ctr"):
         out.append((7, "ctr_above", f"a click rate of {pct1(pf['ctr'])} against a {noun} average of {pct1(ctx.peer('avg_ctr'))}",
                     ("strength_ctr", f"CTR {pct1(pf['ctr'])} vs peer average {pct1(ctx.peer('avg_ctr'))}.", "merchant.performance.ctr vs category.peer_stats.avg_ctr"),
                     [pct1(pf["ctr"]).rstrip('%'), pct1(ctx.peer("avg_ctr")).rstrip('%')]))

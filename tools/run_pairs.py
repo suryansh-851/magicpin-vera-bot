@@ -33,15 +33,16 @@ def main() -> None:
     customers = load_dir("customers", "customer_id")
     triggers = load_dir("triggers", "id")
     pairs = json.load(open(os.path.join(ROOT, "expanded", "test_pairs.json")))["pairs"]
-    lines, bad = [], 0
+    lines, bad, suppressed = [], 0, 0
     for p in pairs:
         if args and p["test_id"] not in args:
             continue
         t, m = triggers[p["trigger_id"]], merchants[p["merchant_id"]]
         c = customers.get(p["customer_id"]) if p.get("customer_id") else None
         d = compose_full(cats[m["category_slug"]], m, t, c, use_llm=("--llm" in sys.argv) or False)
-        flag = "OK " if (d.sendable and not d.validation) else "BAD"
+        flag = "BAD" if d.validation else "OK" if d.sendable else "SUPPRESSED"
         bad += flag == "BAD"
+        suppressed += flag == "SUPPRESSED"
         print(f"\n=== {p['test_id']}  {t['kind']}  | {m['identity']['name']} ({m['category_slug']}, {m['identity']['city']})"
               + (f" | customer {c['identity']['name']} lang={c['identity'].get('language_pref')}" if c else "")
               + f"  [{flag}]")
@@ -52,7 +53,7 @@ def main() -> None:
             print("VALIDATOR:", "; ".join(d.validation))
         lines.append({"test_id": p["test_id"], "body": d.body, "cta": d.cta, "send_as": d.send_as,
                       "suppression_key": d.suppression_key, "rationale": d.rationale})
-    print(f"\n{len(lines)} rendered, {bad} flagged")
+    print(f"\n{len(lines)} pairs, {suppressed} policy suppressions, {bad} validator flags")
     if write:
         with open(os.path.join(ROOT, "submission.jsonl"), "w") as f:
             for l in lines:

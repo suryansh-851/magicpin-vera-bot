@@ -23,6 +23,11 @@ def _sentence(s: str) -> str:
     return s
 
 
+def _clean(text: str) -> str:
+    text = re.sub(r"\.\.+", ".", text)
+    return re.sub(r"\s+([,.?!])", r"\1", text).strip()
+
+
 def assemble(ctx: Ctx, plan: Plan) -> str:
     parts: list = []
     if ctx.scope == "customer" or plan.greeting:
@@ -35,14 +40,9 @@ def assemble(ctx: Ctx, plan: Plan) -> str:
     for s in plan.supports:
         parts.append(_sentence(s))
     text = " ".join(p for p in parts if p)
-    if plan.draft:
-        text += "\n\n" + plan.draft.strip() + "\n\n"
-    elif plan.ask:
-        text += " "
-    text += _sentence(plan.ask)
+    tail = _sentence(plan.ask)
     if plan.optout:
-        text += " " + _sentence(plan.optout)
-    text = re.sub(r"[ ]+\n", "\n", text)
-    text = re.sub(r"\.\.+", ".", text)
-    text = re.sub(r"\s+([,.?!])", r"\1", text)
-    return text.strip()
+        tail = f"{tail} {_sentence(plan.optout)}".strip()
+    if plan.draft:
+        return "\n\n".join(part for part in (_clean(text), plan.draft.strip(), _clean(tail)) if part)
+    return _clean(f"{text} {tail}")

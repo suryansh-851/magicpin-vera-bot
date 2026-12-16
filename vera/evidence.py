@@ -4,6 +4,7 @@ Which offers really belong to the merchant? May we message this customer, and ho
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Optional
 
 from .normalize import (WEEKDAYS, as_dict, as_list, as_num, as_str, g, informative_payload, parse_dt,
@@ -31,7 +32,7 @@ def perf(merchant: dict) -> dict:
 def grade_perf(kind: str, merchant: dict, payload: dict) -> dict:
     """grade in {confirmed, weak, contradicted, unverifiable}.
 
-    Real payload (metric + delta_pct): trust it, but cross-check with delta_7d.
+    Prefer the current merchant snapshot when the trigger and snapshot cover the same interval.
     Placeholder payload: the merchant's own delta_7d decides what, if anything, happened.
     """
     want = DIRECTION.get(kind, "down")
@@ -39,26 +40,34 @@ def grade_perf(kind: str, merchant: dict, payload: dict) -> dict:
     metric = as_str(payload.get("metric")).lower() or None
     delta = as_num(payload.get("delta_pct"))
     window = as_str(payload.get("window")) or "7d"
-    if metric and delta is not None:
-        own = pf.get({"views": "v7", "calls": "c7", "ctr": "ctr7"}.get(metric, ""), None) if metric in ("views", "calls", "ctr") else None
-        right_way = (delta < 0) == (want == "down")
-        grade = "confirmed" if right_way and abs(delta) >= BIG else ("weak" if right_way else "contradicted")
+    fields = {"views": "v7", "calls": "c7", "ctr": "ctr7"}
+    if metric in (*fields, "leads", "directions") and delta is not None:
+        source = "trigger.payload"
         note = ""
-        if own is not None and (own < 0) != (delta < 0) and abs(own) >= 0.05:
-            grade = "weak"
-            note = "payload and merchant delta_7d disagree"
+        own = pf.get(fields.get(metric)) if window.lower() in ("7d", "7 days", "week", "weekly", "wow") else None
+        if own is not None and abs(own - delta) >= 0.01:
+            delta, window = own, "7d"
+            source = f"merchant.performance.delta_7d.{metric}_pct"
+            note = "the current snapshot differs from the trigger for the same metric and window"
+        grade = _grade(delta, want)
         return {"grade": grade, "metric": metric, "delta": delta, "window": window, "pf": pf,
-                "source": "trigger.payload", "note": note}
+                "source": source, "note": note}
     # placeholder or partial payload -> use the merchant's own numbers
     cands = [(m, pf[k]) for m, k in (("views", "v7"), ("calls", "c7")) if pf[k] is not None]
     if not cands:
         return {"grade": "unverifiable", "metric": None, "delta": None, "window": "7d", "pf": pf,
                 "source": "merchant.performance.delta_7d", "note": "no delta_7d on the merchant"}
     best = min(cands, key=lambda x: x[1]) if want == "down" else max(cands, key=lambda x: x[1])
-    right_way = (best[1] < 0) if want == "down" else (best[1] > 0)
-    grade = "confirmed" if right_way and abs(best[1]) >= BIG else ("weak" if right_way else "contradicted")
-    return {"grade": grade, "metric": best[0], "delta": best[1], "window": "7d", "pf": pf,
+    return {"grade": _grade(best[1], want), "metric": best[0], "delta": best[1], "window": "7d", "pf": pf,
             "source": "merchant.performance.delta_7d", "note": ""}
+
+
+def _grade(delta: float, wanted: str) -> str:
+    if delta == 0:
+        return "weak"
+    if (delta < 0) != (wanted == "down"):
+        return "contradicted"
+    return "confirmed" if abs(delta) >= BIG else "weak"
 
 
 # ----------------------------------------------------------------------------
@@ -66,12 +75,34 @@ def grade_perf(kind: str, merchant: dict, payload: dict) -> dict:
 # ----------------------------------------------------------------------------
 
 
-def active_offers(merchant: dict) -> list:
-    out = []
-    for o in as_list(merchant.get("offers")):
-        if isinstance(o, dict) and as_str(o.get("status")).lower() == "active" and as_str(o.get("title")):
-            out.append(o)
-    return out
+def active_offers(merchant: dict, now: Optional[datetime] = None) -> list:
+    return [o for o in as_list(merchant.get("offers")) if isinstance(o, dict) and as_str(o.get("title"))
+            and as_str(o.get("status")).lower() == "active" and _offer_in_window(o, now)]
+
+
+def _offer_in_window(offer: dict, now: Optional[datetime]) -> bool:
+    start = next((offer.get(k) for k in ("starts_at", "valid_from", "started") if offer.get(k)), None)
+    end = next((offer.get(k) for k in ("expires_at", "ends_at", "valid_until", "ended") if offer.get(k)), None)
+    for value, is_start in ((start, True), (end, False)):
+        if value is None:
+            continue
+        parsed = parse_dt(value)
+        if parsed is None:
+            return False
+        if now is None:
+            # A validity deadline needs a clock. An explicit end also makes the offer ineligible.
+            if not is_start:
+                return False
+            continue
+        if len(value.strip()) == 10:
+            outside = now.date() < parsed.date() if is_start else now.date() > parsed.date()
+        else:
+            comparable = now.replace(tzinfo=now.tzinfo or timezone.utc)
+            parsed = parsed.replace(tzinfo=parsed.tzinfo or comparable.tzinfo)
+            outside = comparable < parsed if is_start else comparable >= parsed
+        if outside:
+            return False
+    return True
 
 
 def _norm_title(t: str) -> str:
@@ -128,7 +159,7 @@ def offer_day_text(title: str) -> str:
 
 KIND_FITS = {
     "chronic_refill_due": {"pharmacies"},
-    "recall_due": {"dentists", "salons"},
+    "recall_due": {"dentists", "salons", "gyms"},
     "trial_followup": {"gyms", "salons"},
     "wedding_package_followup": {"salons"},
 }
@@ -147,36 +178,35 @@ def kind_fits(kind: str, cat_slug: str) -> bool:
 # Customer consent
 # ----------------------------------------------------------------------------
 
+# A win-back is a promotional offer, so a recorded promotional scope covers it.
+_WINBACK = frozenset({"winback_offers", "winback_reminders", "renewal_reminders", "promotional_offers"})
+# Kinds that are plain reminders: an explicit reminder_opt_in=True preference covers them even when the scope list is promo-only.
+_REMINDER_KINDS = frozenset({"recall_due", "appointment_tomorrow", "chronic_refill_due"})
 CONSENT_FOR = {
-    "recall_due": ("recall", "appointment"),
-    "appointment_tomorrow": ("appointment",),
-    "chronic_refill_due": ("refill", "recall", "delivery"),
-    "customer_lapsed_soft": ("winback", "recall", "renewal", "program"),
-    "customer_lapsed_hard": ("winback", "recall", "renewal", "program"),
-    "wedding_package_followup": ("bridal", "appointment"),
-    "trial_followup": ("program", "trial", "kids"),
+    "recall_due": frozenset({"recall_reminders", "recall_alerts"}),
+    "appointment_tomorrow": frozenset({"appointment_reminders"}),
+    "chronic_refill_due": frozenset({"refill_reminders", "refill_alerts"}),
+    "customer_lapsed_soft": _WINBACK,
+    "customer_lapsed_hard": _WINBACK,
+    "wedding_package_followup": frozenset({"bridal_package_followup", "wedding_package_followup"}),
+    "trial_followup": frozenset({"program_updates", "kids_program_updates", "trial_followup"}),
 }
 
 
 def consent_mode(customer: dict, kind: str) -> tuple:
-    """('full' | 'light' | 'none', reason).
-
-    none  : opted out, or consent scope empty
-    full  : the scope covers this kind of message
-    light : consent exists but only for promotions / something else -> short, non-clinical, easy opt-out
-    """
+    """A recorded topic-specific scope is needed for proactive customer outreach."""
     prefs = as_dict(customer.get("preferences"))
-    if prefs.get("reminder_opt_in") is False:
-        return "none", "customer has reminder_opt_in = false"
-    scope = [as_str(x).lower() for x in as_list(g(customer, "consent", "scope")) if as_str(x)]
+    consent = as_dict(customer.get("consent"))
+    if prefs.get("reminder_opt_in") is False or consent.get("opted_out") is True or consent.get("revoked_at"):
+        return "none", "customer has withdrawn reminder consent"
+    scope = {re.sub(r"[\s-]+", "_", x.strip().lower()) for x in as_list(consent.get("scope")) if isinstance(x, str) and x.strip()}
     if not scope:
         return "none", "customer has no consent on record"
-    wanted = CONSENT_FOR.get(kind)
-    if wanted and any(any(w in s for w in wanted) for s in scope):
+    if scope.intersection(CONSENT_FOR.get(kind, ())):
         return "full", "consent scope covers this reminder"
-    if any("promo" in s for s in scope):
-        return "light", "consent is for promotional offers only -> light, non-clinical message with opt-out"
-    return "light", "consent scope does not name this reminder -> light message with opt-out"
+    if kind in _REMINDER_KINDS and prefs.get("reminder_opt_in") is True:
+        return "full", "the customer explicitly opted in to reminders"
+    return "none", "customer consent scope does not cover this trigger"
 
 
 # ----------------------------------------------------------------------------
